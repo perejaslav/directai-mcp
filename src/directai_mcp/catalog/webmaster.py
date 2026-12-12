@@ -12,7 +12,7 @@ Docs: https://yandex.ru/dev/webmaster/doc/ru/
 пользователей» дают не более 3 групп разрешений, и Вебмастер в них не влезает;
 приложения «для доступа к API» лимита не имеют.
 
-Только чтение: GET-ресурсы. Запись в Вебмастере (добавление/удаление сайта,
+Только чтение: GET и POST query-analytics/list. Запись в Вебмастере (добавление/удаление сайта,
 переобход, sitemap) сознательно не реализована — если понадобится, её нужно
 заводить через registry.write_action(...) с планом и guard, как у Директа.
 """
@@ -46,9 +46,10 @@ def _hint(status: int) -> str:
 
 
 async def _get(
-    token: str, path: str, params: dict[str, Any] | None = None
+    token: str, path: str, params: dict[str, Any] | None = None,
+    *, analytics: dict[str, Any] | None = None,
 ) -> Any:
-    """GET https://api.webmaster.yandex.net/v4/<path> с OAuth-токеном.
+    """GET или аналитический POST https://api.webmaster.yandex.net/v4/<path> с OAuth-токеном.
 
     Транспорт принудительно IPv4: у api.webmaster.yandex.net в DNS первым идёт
     AAAA-адрес, а TLS поверх IPv6 на этой машине рвётся (curl без -4 даёт 000,
@@ -60,13 +61,16 @@ async def _get(
         async with httpx.AsyncClient(
             timeout=30.0, transport=transport
         ) as client:
-            resp = await client.get(
+            if analytics is not None and not path.endswith("/query-analytics/list"):
+                raise WebmasterError("Unexpected analytics endpoint")
+            resp = await client.request(
+                "POST" if analytics is not None else "GET",
                 url,
                 headers={
                     "Authorization": "OAuth " + token,
                     "Accept": "application/json",
                 },
-                params=params,
+                params=params, json=analytics,
             )
     except httpx.HTTPError as exc:
         raise WebmasterError(
@@ -244,7 +248,7 @@ class WebmasterQueryParams(_WmParams):
         description=(
             "Ресурс API v4 относительно /user/{user-id}/hosts/{host-id}/: "
             "diagnostics, indexing/history, search-queries/popular, "
-            "query-analytics/list, links/internal/broken/samples, "
+            "links/internal/broken/samples, "
             "search-urls/in-search/history, sqi-history и т.п. "
             "Только GET-ресурсы. У search-queries/popular обязателен "
             "query={'order_by': 'TOTAL_SHOWS'|'TOTAL_CLICKS'}, "
@@ -292,3 +296,36 @@ async def _query(ctx: Ctx, params: BaseModel) -> str:
     shown = body[:limit]
     cut = "\n… (обрезано, увеличьте limit)" if len(body) > limit else ""
     return f"webmaster_query: /v4/{path}\n\n{shown}{cut}"
+
+
+class AnalyticsParams(BaseModel):
+    host_id: str = Field(pattern=r"^https?:[\w.-]+:\d+$")
+    phrase: str | None = Field(None, min_length=1, description="Точная фраза для разбивки по URL")
+    region_ids: list[int] | None = None
+    offset: int = Field(0, ge=0)
+    limit: int = Field(20, ge=1, le=500)
+
+
+@action(
+    "webmaster_analytics",
+    "read",
+    "Вебмастер: мониторинг за две недели, запросы или URL по точной фразе",
+    ("webmaster", "поисковые запросы", "URL", "мониторинг"),
+    AnalyticsParams,
+)
+async def _analytics(ctx: Ctx, params: BaseModel) -> str:
+    assert isinstance(params, AnalyticsParams)
+    body = params.model_dump(exclude={"host_id", "phrase"}, exclude_none=True)
+    body["text_indicator"] = "QUERY"
+    if params.phrase:
+        body["text_indicator"] = "URL"
+        body["filters"] = {"text_filters": [
+            {"text_indicator": "QUERY", "operation": "TEXT_MATCH", "value": params.phrase}
+        ]}
+    try:
+        uid = await _user_id(ctx)
+        path = f"user/{uid}/hosts/{params.host_id}/query-analytics/list"
+        data = await _get(_token(ctx), path, analytics=body)
+    except WebmasterError as exc:
+        return f"Ошибка Вебмастера: {exc}"
+    return json.dumps(data, ensure_ascii=False)

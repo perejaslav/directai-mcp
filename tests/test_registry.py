@@ -63,6 +63,7 @@ EXPECTED = frozenset(
         "webmaster_hosts",
         "webmaster_summary",
         "webmaster_query",
+        "webmaster_analytics",
         "audience_segments_list",
         "audience_segment_get",
         "audience_segment_from_file",

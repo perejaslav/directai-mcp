@@ -1,4 +1,4 @@
-"""v1.2.4: Вебмастер (API v4) — 3 read-действия, отдельный токен, IPv4-транспорт."""
+"""v1.2.4: Вебмастер (API v4) — 4 read-действия, отдельный токен, IPv4-транспорт."""
 
 import inspect
 
@@ -7,7 +7,7 @@ import directai_mcp.config as cfg
 from directai_mcp.catalog.registry import ACTIONS, Ctx
 from directai_mcp.config import AccountEntry, Settings
 
-NAMES = ("webmaster_hosts", "webmaster_summary", "webmaster_query")
+NAMES = ("webmaster_hosts", "webmaster_summary", "webmaster_query", "webmaster_analytics")
 
 
 def _ctx(tmp_path) -> Ctx:
@@ -78,3 +78,22 @@ async def test_webmaster_hosts_renders_offline(monkeypatch, tmp_path):
     )
     assert "example.com" in out
     assert "9000001" in out
+
+
+async def test_webmaster_analytics_by_query(monkeypatch, tmp_path):
+    async def fake_get(token, path, params=None, *, analytics=None):
+        if path == "user":
+            return {"user_id": 42}
+        assert path == "user/42/hosts/https:example.com:443/query-analytics/list"
+        assert analytics["text_indicator"] == "URL"
+        assert analytics["filters"]["text_filters"] == [
+            {"text_indicator": "QUERY", "operation": "TEXT_MATCH", "value": "пример"}
+        ]
+        return {"count": 0}
+
+    monkeypatch.setattr(wm, "_get", fake_get)
+    monkeypatch.setattr(wm, "_token", lambda ctx: "fake")
+    out = await ACTIONS["webmaster_analytics"].run(
+        _ctx(tmp_path), wm.AnalyticsParams(host_id="https:example.com:443", phrase="пример")
+    )
+    assert out == '{"count": 0}'
