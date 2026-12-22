@@ -14,6 +14,19 @@
 - `playbooks.md`: ссылка на `examples/harness-configs.md` помечена как путь
   репозитория — рядом с установленным скиллом этой папки нет.
 
+## v1.17.6 (2026-12-22) — Метрика: декодирование chunked и gzip
+
+- Исправлено падение `metrika_traffic` на больших ответах (`group_by=landing`
+  за 7–14 дней, `region` за 14 дней): транспорт `_mget` в
+  `catalog/metrika_goals.py` теперь декодирует `Transfer-Encoding: chunked`
+  (несколько чанков, extensions, трейлеры; заголовки регистронезависимы)
+  и `Content-Encoding: gzip`. Битый поток даёт `metrika chunked: ...` или
+  `metrika gzip: ...` вместо `bad json`.
+- Фикс транспорта также распространяется на `metrika_goals_report` и
+  `metrika_bytime`. Сигнатура `_mget` и обработка статусов 400/403/429 не
+  менялись.
+- Тесты: `tests/test_v1176_metrika_chunked.py` (17).
+
 ## v1.17.5 (2026-11-04) — расписание меняет только указанные дни
 
 - **Исправлена ошибка v1.17.4:** `schedule.days` заменял расписание целиком,

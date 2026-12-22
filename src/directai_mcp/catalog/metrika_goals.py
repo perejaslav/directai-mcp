@@ -12,10 +12,12 @@ v1.1.30: + инфо счётчика (имя/сайт/статус) и визи�
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import socket
 import ssl
+import zlib
 from urllib.parse import urlencode
 
 from directai_mcp.catalog.registry import Ctx
@@ -44,6 +46,84 @@ def cache_scope(token: str) -> str:
 
 class MetrikaError(Exception):
     """Metrika API read error (fallback handled by caller)."""
+
+
+def _parse_headers(head: bytes) -> dict[str, str]:
+    """Заголовки HTTP регистронезависимо; повторы склеиваются через запятую."""
+    out: dict[str, str] = {}
+    for raw_line in head.split(b"\r\n")[1:]:
+        name, sep, value = raw_line.partition(b":")
+        if not sep:
+            continue
+        key = name.decode("latin-1").strip().lower()
+        val = value.decode("latin-1").strip()
+        if key:
+            out[key] = f"{out[key]}, {val}" if key in out else val
+    return out
+
+
+def _decode_chunked(data: bytes) -> bytes:
+    """Декодировать Transfer-Encoding: chunked (extensions, trailers)."""
+    pos = 0
+    out = bytearray()
+    hex_digits = "0123456789abcdefABCDEF"
+    while True:
+        line_end = data.find(b"\r\n", pos)
+        if line_end < 0:
+            raise MetrikaError("metrika chunked: неожиданный конец потока")
+        line = data[pos:line_end]
+        pos = line_end + 2
+        size_part = line.split(b";", 1)[0].strip()
+        if not size_part or any(chr(c) not in hex_digits for c in size_part):
+            shown = size_part.decode("latin-1", "replace")
+            raise MetrikaError(f"metrika chunked: неверный размер чанка {shown!r}")
+        size = int(size_part, 16)
+        if size == 0:
+            # Трейлеры после нулевого чанка — до пустой строки.
+            while True:
+                trailer_end = data.find(b"\r\n", pos)
+                if trailer_end < 0:
+                    raise MetrikaError(
+                        "metrika chunked: неожиданный конец потока в трейлерах")
+                trailer = data[pos:trailer_end]
+                pos = trailer_end + 2
+                if not trailer:
+                    return bytes(out)
+        if len(data) - pos < size + 2:
+            raise MetrikaError("metrika chunked: неожиданный конец потока")
+        chunk = data[pos : pos + size]
+        pos += size
+        if data[pos : pos + 2] != b"\r\n":
+            raise MetrikaError("metrika chunked: после данных чанка нет CRLF")
+        pos += 2
+        out.extend(chunk)
+
+
+def _decode_body(headers: dict[str, str], body: bytes) -> bytes:
+    """Снять transfer-coding (chunked), затем content-coding (gzip)."""
+    transfer = [
+        token.strip().lower()
+        for token in headers.get("transfer-encoding", "").split(",")
+        if token.strip()
+    ]
+    if "chunked" in transfer:
+        body = _decode_chunked(body)
+    encoding = headers.get("content-encoding", "").strip().lower()
+    if encoding in ("gzip", "x-gzip"):
+        try:
+            body = gzip.decompress(body)
+        except (OSError, EOFError, zlib.error) as e:
+            raise MetrikaError(f"metrika gzip: {e}") from None
+    elif encoding and encoding != "identity":
+        raise MetrikaError(
+            f"metrika encoding: неподдерживаемый Content-Encoding {encoding!r}")
+    return body
+
+
+def _parse_response(resp: bytes) -> tuple[str, bytes]:
+    head, _, rbody = resp.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].decode("latin-1")
+    return status, _decode_body(_parse_headers(head), rbody)
 
 
 def _mget(token: str, path: str, timeout: float = 30.0) -> tuple[str, str]:
@@ -80,9 +160,8 @@ def _mget(token: str, path: str, timeout: float = 30.0) -> tuple[str, str]:
     finally:
         tls.close()
     resp = b"".join(chunks)
-    h, _, rbody = resp.partition(b"\r\n\r\n")
-    status = h.split(b"\r\n", 1)[0].decode("latin-1")
-    return status, rbody.decode("utf-8", "replace")
+    status, body = _parse_response(resp)
+    return status, body.decode("utf-8", "replace")
 
 
 def _check_status(what: str, status: str) -> None:
