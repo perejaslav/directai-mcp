@@ -174,6 +174,8 @@ async def test_update_unknown_campaign_rejected(respx_mock, tmp_path):
 
 async def test_adgroups_create_marks_unified(respx_mock, tmp_path):
     _types(respx_mock, campaign_type="UNIFIED_CAMPAIGN")
+    respx_mock.post(f"{BASE}/campaigns").mock(return_value=_ok({"Campaigns": [
+        {"Id": 2, "Name": "[TEST DirectAI] K", "Type": "UNIFIED_CAMPAIGN"}]}))
     out = await do_plan_write(
         _ctx(tmp_path),
         "adgroups_create",
@@ -189,6 +191,8 @@ async def test_adgroups_create_marks_unified(respx_mock, tmp_path):
 
 
 async def test_adgroups_create_unknown_campaign_rejected(respx_mock, tmp_path):
+    respx_mock.post(f"{BASE}/campaigns").mock(return_value=_ok({"Campaigns": [
+        {"Id": 2, "Name": "[TEST DirectAI] K", "Type": "TEXT_CAMPAIGN"}]}))
     respx_mock.post(f"{BASE_V501}/campaigns").mock(return_value=_ok({"Campaigns": []}))
     out = await do_plan_write(
         _ctx(tmp_path),
@@ -327,6 +331,7 @@ async def test_create_chain_has_no_moderate(respx_mock, tmp_path):
                 "Campaigns": [
                     {
                         "Id": 2,
+                        "Name": "[TEST DirectAI] Цепочка",
                         "NegativeKeywords": {"Items": []},
                         "UnifiedCampaign": {"BiddingStrategy": {}},
                     }

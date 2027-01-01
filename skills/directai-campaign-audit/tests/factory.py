@@ -78,7 +78,7 @@ def metric_block(impressions, clicks, cost, conversions):
 
 
 def compare_rows(a: dict, b: dict) -> list:
-    """Повторяет поведение stats_compare: Δ% от базы A и перевёрнутый знак у части метрик."""
+    """Фикстура A/B/Δ/Δ% (тест не зависит от знака инструмента)."""
     def row(name, va, vb, *, kind="number"):
         if va is None or vb is None:
             return {"Метрика": name, "A": "—", "B": "—", "Δ": "—", "Δ%": "—"}

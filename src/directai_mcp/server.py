@@ -514,6 +514,7 @@ async def _plan_write(ctx: Ctx, name: str, params: dict) -> str:
         preview=prep["preview"],
         warnings=prep.get("warnings", []),
         danger=reasons,
+        precondition=prep.get("precondition"),
     )
     plan_id = plans_for(ctx).put(plan)
     from directai_mcp.catalog.common import net_summary
@@ -537,6 +538,30 @@ async def _plan_write(ctx: Ctx, name: str, params: dict) -> str:
         lines.insert(0, mark)
     lines += ["", "Действует 15 минут. Покажи пользователю и получи согласие."]
     return "\n".join(lines)
+
+
+def _sanitize_text(ctx: Ctx, text: object) -> str:
+    from directai_mcp.log import redact
+
+    out = redact(str(text))
+    token = getattr(ctx, "token", "") or ""
+    if len(token) >= 6:
+        out = out.replace(token, "***")
+    return out
+
+
+def _sanitize_obj(ctx: Ctx, value: object) -> object:
+    """Скрыть в данных только точное значение токена, не трогая другие значения."""
+    token = getattr(ctx, "token", "") or ""
+    if len(token) < 6:
+        return value
+    if isinstance(value, str):
+        return value.replace(token, "***")
+    if isinstance(value, list):
+        return [_sanitize_obj(ctx, v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_obj(ctx, v) for k, v in value.items()}
+    return value
 
 
 async def do_apply_write(
@@ -596,32 +621,79 @@ async def do_apply_write(
 
     entry = _Entry(alias=entry_login, login=entry_login)
     mark = "[ПЕСОЧНИЦА] " if ctx.sandbox else ""
+    from directai_mcp.catalog.precondition import check_precondition
+
     try:
-        apply_result = await act.apply(ctx, entry, plan)
-    except DirectUnverifiedError as e:
-        apply_result = {
-            "status": "unverified",
-            "lines": [f"Результат неизвестен: {e.human_message()}"],
-            "response": {"error": e.human_message()},
-        }
-    except DirectError as e:
+        precondition_error = await check_precondition(ctx, entry_login, plan)
+    except Exception as e:  # noqa: BLE001 (любой сбой проверки = отказ с журналом)
+        msg = _sanitize_text(ctx, str(e) or type(e).__name__)
+        precondition_error = (
+            "не удалось перечитать состояние перед записью: "
+            f"{type(e).__name__}: {msg}; запись не выполнена"
+        )
+    if precondition_error is not None:
+        precondition_error = _sanitize_text(ctx, precondition_error)
         apply_result = {
             "status": "failed",
-            "lines": [f"Ошибка API: {e.human_message()}"],
-            "response": {"error": e.human_message()},
+            "lines": [precondition_error],
+            "response": {"error": precondition_error},
         }
-    status = apply_result.get("status", "failed")
-    plan.last_response = apply_result  # type: ignore[attr-defined]
-    try:
-        verify_result = await act.verify(ctx, entry, plan)
-    except DirectError as e:
         verify_result = {
             "after": None,
             "ok": False,
-            "note": f"read-back не удался: {e.human_message()}",
+            "note": "запись не выполнена: состояние изменилось или не перечитано.",
         }
-    after = verify_result.get("after")
-    note = str(verify_result.get("note", ""))
+    else:
+        try:
+            apply_result = await act.apply(ctx, entry, plan)
+        except DirectUnverifiedError as e:
+            msg = _sanitize_text(ctx, e.human_message())
+            apply_result = {
+                "status": "unverified",
+                "lines": [f"Результат неизвестен: {msg}"],
+                "response": {"error": msg},
+            }
+        except DirectError as e:
+            msg = _sanitize_text(ctx, e.human_message())
+            apply_result = {
+                "status": "failed",
+                "lines": [f"Ошибка API: {msg}"],
+                "response": {"error": msg},
+            }
+        except Exception as e:  # noqa: BLE001 (сбой записи не должен терять журнал)
+            msg = _sanitize_text(ctx, str(e) or type(e).__name__)
+            label = f"{type(e).__name__}: {msg}"
+            apply_result = {
+                "status": "unverified",
+                "lines": [f"Результат неизвестен: {label}"],
+                "response": {"error": label},
+            }
+        status = apply_result.get("status", "failed")
+        plan.last_response = apply_result  # type: ignore[attr-defined]
+        try:
+            verify_result = await act.verify(ctx, entry, plan)
+        except DirectError as e:
+            verify_result = {
+                "after": None,
+                "ok": False,
+                "note": "read-back не удался: "
+                + _sanitize_text(ctx, e.human_message()),
+            }
+        except Exception as e:  # noqa: BLE001
+            msg = _sanitize_text(ctx, str(e) or type(e).__name__)
+            verify_result = {
+                "after": None,
+                "ok": False,
+                "note": f"read-back не удался: {type(e).__name__}: {msg}",
+            }
+    status = apply_result.get("status", "failed")
+    after = _sanitize_obj(ctx, verify_result.get("after"))
+    note = _sanitize_text(ctx, verify_result.get("note", ""))
+    apply_result["lines"] = _sanitize_obj(
+        ctx, apply_result.get("lines", []))
+    if apply_result.get("response") is not None:
+        apply_result["response"] = _sanitize_obj(
+            ctx, apply_result.get("response"))
     if status == "applied" and not verify_result.get("ok"):
         status = "unverified"
     if verify_result.get("display_empty") and status == "applied":
@@ -677,11 +749,18 @@ def do_get_log(
         return "Журнал пуст."
     conn = journal_mod.connect(ctx.data_dir or data_dir())
     try:
-        rows = journal_mod.recent(conn, limit, None, campaign_id)
+        if logins is None:
+            rows = journal_mod.recent(conn, limit, None, campaign_id)
+        else:
+            # Фильтр по кабинету — в SQL, до LIMIT: иначе свежие записи
+            # других кабинетов вытесняют нужные.
+            rows = []
+            for login in sorted(logins):
+                rows.extend(journal_mod.recent(conn, limit, login, campaign_id))
     finally:
         conn.close()
-    if logins is not None:
-        rows = [r for r in rows if r["account"] in logins]
+    rows.sort(key=lambda r: r["id"], reverse=True)
+    rows = rows[:limit]
     if not rows:
         return "Журнал пуст."
     lines = ["Журнал операций:"]

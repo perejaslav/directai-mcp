@@ -80,12 +80,12 @@ def test_instructions_and_docs_state_the_rule():
     for phrase in ("это защита, а не ошибка", "не ищите и не меняйте конфиг guard"):
         assert phrase in " ".join(INSTRUCTIONS.split()).lower()
     root = Path(__file__).resolve().parent.parent
-    readme = (root / "README.md").read_text(encoding="utf-8")
+    safety = (root / "docs" / "safety.md").read_text(encoding="utf-8")
     overview = (root / "docs" / "PUBLIC-OVERVIEW.md").read_text(encoding="utf-8")
-    assert "6.1 Правило для агентов-клиентов MCP" in readme
+    assert "## Правило для агентов-клиентов MCP" in safety
     for phrase in ("не ищет и не меняет", "не предлагает обход",
                    "не переносит", "только ваше ручное решение"):
-        assert phrase in readme
+        assert phrase in safety
     assert "Блокировка guard — это защита, а не ошибка" in overview
     for phrase in ("конфиг guard", "обход", "явного указания"):
         assert phrase in overview

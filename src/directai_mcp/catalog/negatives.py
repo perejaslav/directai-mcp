@@ -335,16 +335,16 @@ async def _current_negatives(
     return camp, groups, group_campaigns
 
 
-async def _current_set_negatives(
+async def _current_set_info(
     ctx: Ctx, entry: AccountEntry, set_id: int
-) -> list[str]:
-    """Текущие фразы общего набора (read-only, для preview replace)."""
+) -> dict:
+    """Текущий общий набор (Name + NegativeKeywords), read-only."""
     client = ctx.direct()
     try:
         items = await client.get_all(
             "negativekeywordsharedsets",
             {"SelectionCriteria": {"Ids": [set_id]},
-             "FieldNames": ["Id", "NegativeKeywords"]},
+             "FieldNames": ["Id", "Name", "NegativeKeywords"]},
             entry.login,
             "NegativeKeywordSharedSets",
         )
@@ -352,8 +352,16 @@ async def _current_set_negatives(
         await client.aclose()
     for item in items:
         if isinstance(item, dict) and item.get("Id") == set_id:
-            return [str(p) for p in _items(item.get("NegativeKeywords"))]
-    return []
+            return item
+    return {}
+
+
+async def _current_set_negatives(
+    ctx: Ctx, entry: AccountEntry, set_id: int
+) -> list[str]:
+    """Текущие фразы общего набора (read-only, для preview replace)."""
+    info = await _current_set_info(ctx, entry, set_id)
+    return [str(p) for p in _items(info.get("NegativeKeywords"))]
 
 
 async def _prepare_negatives_set(
@@ -482,8 +490,10 @@ async def _prepare_negatives_set(
             f"новый набор «{params.new_shared_set.name}»: "
             f"{len(params.new_shared_set.negatives)} фраз"
         )
+    cur_set: dict = {}
     if params.update_shared_set is not None:
         upd = params.update_shared_set
+        cur_set = await _current_set_info(ctx, entry, upd.id)
         body: dict = {"Id": upd.id}
         if upd.name is not None:
             body["Name"] = upd.name
@@ -495,7 +505,7 @@ async def _prepare_negatives_set(
             # Наборы — всегда replace: превью было → станет + предупреждение.
             _validate_negatives(upd.negatives, MAX_NEG_TOTAL_SET,
                                 f"набор {upd.id}")
-            before = await _current_set_negatives(ctx, entry, upd.id)
+            before = [str(p) for p in _items(cur_set.get("NegativeKeywords"))]
             preview.append(
                 f"набор {upd.id}: было {len(before)} → станет "
                 f"{len(upd.negatives)}. ВНИМАНИЕ: существующие фразы "
@@ -512,6 +522,27 @@ async def _prepare_negatives_set(
         )
         if upd.negatives is None:
             preview.append(f"набор {upd.id}: обновление")
+    from directai_mcp.catalog.precondition import _norm_neg_list
+    precondition: dict = {}
+    if params.campaign_ids:
+        precondition["campaigns"] = {
+            str(cid): _norm_neg_list(current_camp.get(cid, []))
+            for cid in params.campaign_ids
+        }
+    if params.adgroup_ids:
+        precondition["adgroups"] = {
+            str(gid): _norm_neg_list(current_groups.get(gid, []))
+            for gid in params.adgroup_ids
+        }
+    if params.update_shared_set is not None:
+        upd = params.update_shared_set
+        sp: dict = {"id": upd.id}
+        if upd.name is not None:
+            sp["name"] = cur_set.get("Name")
+        if upd.negatives is not None:
+            sp["negatives"] = _norm_neg_list(
+                cur_set.get("NegativeKeywords"))
+        precondition["shared_set"] = sp
     group_cids = sorted({c for c in group_campaigns.values() if c})
     return {
         # v1.13.0: кампании правок (прямые + через группы) — для журнала.
@@ -524,6 +555,7 @@ async def _prepare_negatives_set(
         "requests": requests,
         "preview": "Будет выполнено:\n" + "\n".join(f"- {line}" for line in preview),
         "warnings": [],
+        "precondition": precondition or None,
     }
 
 
@@ -550,13 +582,20 @@ async def _apply_negatives_set(ctx: Ctx, entry: AccountEntry, plan) -> dict:
                 key = "UpdateResults"
             try:
                 result = await client.call(service, method, body, entry.login, version)
-            except DirectUnverifiedError:
-                raise
-            except DirectError as e:
+            except DirectUnverifiedError as e:
+                if not response and not all_lines:
+                    raise
                 return {
-                    "status": "failed",
+                    "status": "unverified",
+                    "lines": all_lines + [f"Результат неизвестен: {e.human_message()}"],
+                    "response": {**response, "error": e.human_message()},
+                }
+            except DirectError as e:
+                status = "partial" if oks > 0 else "failed"
+                return {
+                    "status": status,
                     "lines": all_lines + [f"Ошибка API: {e.human_message()}"],
-                    "response": {"error": e.human_message()},
+                    "response": {**response, "error": e.human_message()},
                 }
             response[f"{service}.{method}"] = result
             ids = _request_ids(service, body)

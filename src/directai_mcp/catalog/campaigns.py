@@ -247,6 +247,8 @@ def _fmt_schedule(time_targeting: object) -> str:
     else:
         items = []
     profiles: dict[int, str] = {}
+    if not sched:
+        return "—"
     for raw in items:
         try:
             nums = [int(p) for p in str(raw).split(",")]
@@ -257,10 +259,12 @@ def _fmt_schedule(time_targeting: object) -> str:
         profiles[nums[0]] = _day_profile(nums[1:])
     if not profiles:
         return "—"
+    # Docs campaigns/get: день, отсутствующий в Schedule.Items, — 100% весь день.
+    default_profile = _day_profile([100] * 24)
     runs: list[list] = []
     for day in range(1, 8):
         if day not in profiles:
-            continue
+            profiles[day] = default_profile
         if runs and runs[-1][2] == profiles[day] and day == runs[-1][1] + 1:
             runs[-1][1] = day
         else:
@@ -1153,28 +1157,17 @@ def _schedule_hours(spec: ScheduleSpec | dict) -> list[int]:
     return list(range(int(start), int(stop)))
 
 
-def _schedule_items(by_day: dict[int, object]) -> list[str]:
-    """Schedule.Items API: «D,h0..h23», где 100 — час включён, 0 — выключен.
+def _schedule_pct_by_day(time_targeting: object) -> dict[int, list[int]] | None:
+    """Проценты по дням (1..7 -> 24 значения). None — Schedule нет.
 
-    Все семь дней: день без показов — строка из нулей.
+    Docs campaigns/get: день, отсутствующий в Schedule.Items, = 100% весь день.
     """
-    return [
-        ",".join(
-            [str(d)] + ["100" if h in (by_day.get(d) or ()) else "0"
-                        for h in range(24)]
-        )
-        for d in range(1, 8)
-    ]
-
-
-def _schedule_by_day(time_targeting: object) -> dict[int, set[int]] | None:
-    """Часы по дням. None — ограничения нет (Schedule в ответе отсутствует)."""
     tt = time_targeting if isinstance(time_targeting, dict) else {}
     sched = tt.get("Schedule")
     if not sched:
         return None
     items = sched.get("Items") if isinstance(sched, dict) else sched
-    by_day: dict[int, set[int]] = {d: set() for d in range(1, 8)}
+    out: dict[int, list[int]] = {d: [100] * 24 for d in range(1, 8)}
     for raw in items or []:
         try:
             nums = [int(p) for p in str(raw).split(",")]
@@ -1182,8 +1175,35 @@ def _schedule_by_day(time_targeting: object) -> dict[int, set[int]] | None:
             continue
         if len(nums) != 25 or not 1 <= nums[0] <= 7:
             continue
-        by_day[nums[0]] = {h for h, pct in enumerate(nums[1:]) if pct > 0}
-    return by_day
+        if any(p < 0 for p in nums[1:]):
+            continue
+        out[nums[0]] = nums[1:]
+    return out
+
+
+def _schedule_pct_rows(time_targeting: object) -> list[list[int]] | None:
+    by_day = _schedule_pct_by_day(time_targeting)
+    if by_day is None:
+        return None
+    return [list(by_day.get(d) or [100] * 24) for d in range(1, 8)]
+
+
+def _schedule_holidays(time_targeting: object) -> dict | None:
+    tt = time_targeting if isinstance(time_targeting, dict) else {}
+    hol = tt.get("HolidaysSchedule")
+    if not isinstance(hol, dict) or not hol:
+        return None
+    return {
+        k: hol.get(k)
+        for k in ("SuspendOnHolidays", "BidPercent", "StartHour", "EndHour")
+    }
+
+
+def _schedule_pct_items(by_day: dict[int, list[int]]) -> list[str]:
+    return [
+        ",".join([str(d)] + [str(p) for p in (by_day.get(d) or [0] * 24)])
+        for d in range(1, 8)
+    ]
 
 
 def _schedule_slots(time_targeting: object) -> set[tuple[int, int]]:
@@ -1197,6 +1217,7 @@ def _schedule_slots(time_targeting: object) -> set[tuple[int, int]]:
     else:
         items = []
     slots: set[tuple[int, int]] = set()
+    days_seen: set[int] = set()
     for raw in items:
         try:
             nums = [int(p) for p in str(raw).split(",")]
@@ -1204,9 +1225,13 @@ def _schedule_slots(time_targeting: object) -> set[tuple[int, int]]:
             continue
         if len(nums) != 25 or not 1 <= nums[0] <= 7:
             continue
+        days_seen.add(nums[0])
         for hour, pct in enumerate(nums[1:]):
             if pct > 0:
                 slots.add((nums[0], hour))
+    for day in range(1, 8):
+        if day not in days_seen:
+            slots.update((day, hour) for hour in range(24))
     return slots
 
 
@@ -1504,7 +1529,8 @@ async def _prepare_campaigns_update(
                 # для ЕПК) — для выбора блока стратегии и версии запроса.
                 "FieldNames": ["Id", "Name", "Type", "ExcludedSites",
                                "DailyBudget"]
-                + (["TimeTargeting"] if schedule_wanted else []),
+                + (["TimeTargeting"] if schedule_wanted else [])
+                + (["NegativeKeywords"] if params.negatives is not None else []),
                 # v1.16.0: ключевые цели и пакетная стратегия — из того же
                 # чтения (лишний запрос платить баллами нельзя).
                 "TextCampaignFieldNames": ["BiddingStrategy", "PriorityGoals",
@@ -1618,24 +1644,24 @@ async def _prepare_campaigns_update(
             )
             cur_tt = cur_tt if isinstance(cur_tt, dict) else {}
             # v1.17.5: меняются только перечисленные дни, остальные остаются
-            # как были. Нет ограничения в ответе — база «круглосуточно».
-            base = _schedule_by_day(cur_tt)
-            by_day: dict[int, set[int]] = (
-                {d: set(range(24)) for d in range(1, 8)} if base is None
-                else {d: set(base.get(d) or ()) for d in range(1, 8)}
+            # как были. v1.17.7: проценты нетронутых дней сохраняются.
+            base = _schedule_pct_by_day(cur_tt)
+            by_day_pct: dict[int, list[int]] = (
+                {d: [100] * 24 for d in range(1, 8)} if base is None
+                else {d: list(base.get(d) or [100] * 24) for d in range(1, 8)}
             )
             if want["off"]:
-                by_day = {d: set(range(24)) for d in range(1, 8)}
+                by_day_pct = {d: [100] * 24 for d in range(1, 8)}
             else:
                 hours = set(want["hours"])
                 for day in want["days"]:
-                    by_day[day] = set(hours)
-            if not any(by_day.values()):
+                    by_day_pct[day] = [100 if h in hours else 0 for h in range(24)]
+            if not any(any(p > 0 for p in row) for row in by_day_pct.values()):
                 raise ValueError(
                     f"кампания {cid}: в итоговом расписании нет ни одного "
                     "часа показов. Снять все показы расписанием нельзя — "
                     "это пауза кампании (campaigns_state).")
-            items = _schedule_items(by_day)
+            items = _schedule_pct_items(by_day_pct)
             tt: dict = {
                 "Schedule": {"Items": items},
                 # Поле обязательно в TimeTargeting — сохраняем текущее.
@@ -1729,12 +1755,33 @@ async def _prepare_campaigns_update(
         + ([goals_desc[cid]] if cid in goals_desc else [])
         + ([schedule_desc[cid]] if cid in schedule_desc else []))
         for cid in params.campaign_ids]
+    from directai_mcp.catalog.precondition import _norm_neg_list, _norm_sites
+    camps_pre: dict = {}
+    for cid in params.campaign_ids:
+        item = next(i for i in found if int(i["Id"]) == cid)
+        exp: dict = {}
+        if params.negatives is not None:
+            exp["negatives"] = _norm_neg_list(item.get("NegativeKeywords"))
+        if params.excluded_sites is not None:
+            exp["excluded_sites"] = _norm_sites(item.get("ExcludedSites"))
+        if given.get("_time_targeting") is not None:
+            cur_tt = (item.get("TimeTargeting")
+                      if isinstance(item.get("TimeTargeting"), dict) else {})
+            exp["schedule"] = {
+                "schedule": _schedule_pct_rows(cur_tt),
+                "consider": str(cur_tt.get("ConsiderWorkingWeekends") or "NO"),
+                "holidays": _schedule_holidays(cur_tt),
+            }
+        if exp:
+            camps_pre[str(cid)] = exp
+    precondition = {"campaigns": camps_pre} if camps_pre else None
     return {
         "before": names,
         "requests": [("campaigns", "update", {"Campaigns": bodies},
                       "v501" if use_v501 else "v5")],
         "preview": "Будет выполнено:\n" + "\n".join(f"- {line}" for line in lines),
         "warnings": warnings,
+        "precondition": precondition,
     }
 
 
@@ -1761,17 +1808,64 @@ async def _verify_campaigns_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict
             if isinstance(body, dict) and body.get("TimeTargeting"):
                 sent_schedule[int(body["Id"])] = body["TimeTargeting"]
     schedule_checked = bool(sent_schedule)
-    full_day = {(d, h) for d in range(1, 8) for h in range(24)}
+    tracking_checked = params.get("tracking_params") is not None
+    strategy_checked = params.get("strategy") is not None
+    sent_strategy: dict[int, dict] = {}
+    for req in requests:
+        if len(req) < 3 or req[1] != "update" or req[0] != "campaigns":
+            continue
+        for body in (req[2] or {}).get("Campaigns") or []:
+            if not isinstance(body, dict) or body.get("Id") is None:
+                continue
+            block = body.get("UnifiedCampaign") or body.get("TextCampaign") or {}
+            if isinstance(block, dict) and block.get("BiddingStrategy") is not None:
+                sent_strategy[int(body["Id"])] = block["BiddingStrategy"]
+
+    def _value_matches(sent: object, got: object) -> bool:
+        if isinstance(sent, dict):
+            if not isinstance(got, dict):
+                return False
+            return all(k in got and _value_matches(v, got[k])
+                       for k, v in sent.items())
+        if isinstance(sent, list):
+            if not isinstance(got, list) or len(sent) != len(got):
+                return False
+            return all(_value_matches(a, b) for a, b in zip(sent, got))
+        if isinstance(sent, bool) or isinstance(got, bool):
+            return sent is got
+        if isinstance(sent, (int, float)) and isinstance(got, (int, float)):
+            return float(sent) == float(got)
+        return sent == got
 
     def _check(current: dict) -> list[str]:
         bad: list[str] = []
         for cid in params["campaign_ids"]:
             cur = current.get(cid, {})
+            block = _block(cur) or {}
             if (
                 params.get("end_date") is not None
                 and cur.get("EndDate") != params["end_date"]
             ):
                 bad.append(f"{cid}.EndDate: {cur.get('EndDate')!r}")
+            if tracking_checked:
+                sent_track = params["tracking_params"]
+                if cur.get("Type") != "UNIFIED_CAMPAIGN":
+                    bad.append(
+                        f"{cid}.tracking_params: не удалось сравнить "
+                        "(TrackingParams читается только у UNIFIED_CAMPAIGN)")
+                elif "TrackingParams" not in block:
+                    bad.append(
+                        f"{cid}.tracking_params: не удалось сравнить (нет в read-back)")
+                elif str(block.get("TrackingParams") or "") != str(sent_track):
+                    bad.append(f"{cid}.tracking_params: {block.get('TrackingParams')!r}")
+            if strategy_checked:
+                want_strategy = sent_strategy.get(cid, params.get("strategy"))
+                got_strategy = block.get("BiddingStrategy")
+                if not isinstance(got_strategy, dict):
+                    bad.append(
+                        f"{cid}.strategy: не удалось сравнить (нет в read-back)")
+                elif not _value_matches(want_strategy, got_strategy):
+                    bad.append(f"{cid}.strategy: расходится")
             if params.get("negatives") is not None:
                 items = (
                     (cur.get("NegativeKeywords") or {}).get("Items")
@@ -1805,30 +1899,50 @@ async def _verify_campaigns_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict
                     )
             if schedule_checked and cid in sent_schedule:
                 cur_tt = cur.get("TimeTargeting")
-                got_slots = _schedule_slots(cur_tt)
-                want_slots = _schedule_slots(sent_schedule[cid])
+                got_pct = _schedule_pct_by_day(cur_tt)
+                want_pct = _schedule_pct_by_day(sent_schedule[cid])
                 has_schedule = bool(
                     isinstance(cur_tt, dict) and cur_tt.get("Schedule"))
+                want_full = (
+                    isinstance(want_pct, dict)
+                    and all(all(p == 100 for p in want_pct[d])
+                            for d in range(1, 8))
+                )
                 # API может не отдавать Schedule для «круглосуточно».
-                if got_slots != want_slots and not (
-                    want_slots == full_day and not has_schedule and not got_slots
+                if got_pct != want_pct and not (
+                    want_full and not has_schedule and got_pct is None
                 ):
-                    bad.append(f"{cid}.schedule: {len(got_slots)} часов")
+                    bad.append(f"{cid}.schedule: проценты/часы расходятся")
         return bad
 
     async def _read() -> dict:
+        text_fields: list[str] = []
+        unified_fields: list[str] = []
+        if goals_checked:
+            text_fields.append("PriorityGoals")
+            unified_fields.append("PriorityGoals")
+        if strategy_checked:
+            text_fields.append("BiddingStrategy")
+            unified_fields.append("BiddingStrategy")
+        # Docs campaigns/get: TrackingParams есть только в
+        # UnifiedCampaignFieldNames, в TextCampaignFieldNames его нет.
+        if tracking_checked:
+            unified_fields.append("TrackingParams")
+        read_params: dict = {
+            "SelectionCriteria": {"Ids": params["campaign_ids"]},
+            "FieldNames": ["Id", "Type", "Name", "EndDate", "NegativeKeywords",
+                           "ExcludedSites", "DailyBudget"]
+            + (["TimeTargeting"] if schedule_checked else []),
+        }
+        if text_fields:
+            read_params["TextCampaignFieldNames"] = text_fields
+        if unified_fields:
+            read_params["UnifiedCampaignFieldNames"] = unified_fields
         client = ctx.direct()
         try:
             found = await client.get_all(
                 "campaigns",
-                {
-                    "SelectionCriteria": {"Ids": params["campaign_ids"]},
-                    "FieldNames": ["Id", "Name", "EndDate", "NegativeKeywords",
-                                   "ExcludedSites", "DailyBudget"]
-                    + (["TimeTargeting"] if schedule_checked else []),
-                    "TextCampaignFieldNames": ["PriorityGoals"],
-                    "UnifiedCampaignFieldNames": ["PriorityGoals"],
-                },
+                read_params,
                 entry.login,
                 "Campaigns",
                 version,

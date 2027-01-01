@@ -482,15 +482,15 @@ async def _current_bids(client, login: str, params: BidsSetParams) -> list[dict]
                 "KeywordBids",
             )
         )
-    for key, ids in (
-        ("AdGroupIds", params.adgroup_ids),
-        ("KeywordIds", params.keyword_ids),
+    for key, ids, limit in (
+        ("AdGroupIds", params.adgroup_ids, 1000),
+        ("KeywordIds", params.keyword_ids, 10000),
     ):
-        if ids:
+        for part in chunk(list(ids), limit):
             items.extend(
                 await client.get_all(
                     "keywordbids",
-                    dict({"SelectionCriteria": {key: ids}}, **fields),
+                    dict({"SelectionCriteria": {key: part}}, **fields),
                     login,
                     "KeywordBids",
                 )
@@ -508,6 +508,13 @@ async def _prepare_bids_set(ctx: Ctx, entry: AccountEntry, params: BaseModel) ->
     from directai_mcp.safety.guard import GuardBlocked
 
     assert isinstance(params, BidsSetParams)
+    selected = sum(bool(x) for x in (
+        params.keyword_ids, params.adgroup_ids, params.campaign_ids))
+    if selected > 1:
+        raise ValueError(
+            "укажите что-то одно: keyword_ids, adgroup_ids или campaign_ids "
+            "(смешивать нельзя)."
+        )
     scopes = _bid_scope(params)
     if not scopes:
         raise ValueError("укажите keyword_ids, adgroup_ids или campaign_ids.")
@@ -522,8 +529,11 @@ async def _prepare_bids_set(ctx: Ctx, entry: AccountEntry, params: BaseModel) ->
         items = await _current_bids(client, entry.login, params)
     finally:
         await client.aclose()
-    if params.keyword_ids and not items:
-        raise GuardBlocked(f"фразы не найдены: {params.keyword_ids}.")
+    if not items:
+        if params.keyword_ids:
+            raise GuardBlocked(f"фразы не найдены: {params.keyword_ids}.")
+        raise GuardBlocked(
+            "фразы не найдены в выбранной области (кампания/группа).")
     new_search = rubles_to_micros(params.search_bid) if params.search_bid is not None else None
     new_network = rubles_to_micros(params.network_bid) if params.network_bid is not None else None
     preview_lines: list[str] = []
@@ -558,7 +568,10 @@ async def _prepare_bids_set(ctx: Ctx, entry: AccountEntry, params: BaseModel) ->
                     warnings.append(warn)
             bodies.append(body)
             preview_lines.append(f"Фраза {kid}: " + "; ".join(parts))
-        requests = [("keywordbids", "set", {"KeywordBids": bodies}, "v5")]
+        requests = [
+            ("keywordbids", "set", {"KeywordBids": part}, "v5")
+            for part in chunk(bodies, 10000)
+        ]
         before = {
             str(k): {"search": _bid_of(found[k], "search"), "network": _bid_of(found[k], "network")}
             for k in params.keyword_ids
@@ -566,20 +579,60 @@ async def _prepare_bids_set(ctx: Ctx, entry: AccountEntry, params: BaseModel) ->
     else:
         before = {}
         requests = []
+        scope_limits = {"CampaignId": 10, "AdGroupId": 1000}
         for field, ids in scopes:
-            bodies = []
-            for scope_id in ids:
-                body = {field: scope_id}
-                desc = []
-                if new_search is not None:
-                    body["SearchBid"] = new_search
-                    desc.append(f"поиск → {money(params.search_bid)} ₽")
-                if new_network is not None:
-                    body["NetworkBid"] = new_network
-                    desc.append(f"сети → {money(params.network_bid)} ₽")
-                bodies.append(body)
-                preview_lines.append(f"{field} {scope_id}: " + ", ".join(desc))
-            requests.append(("keywordbids", "set", {"KeywordBids": bodies}, "v5"))
+            for part_ids in chunk(list(ids), scope_limits.get(field, 1000)):
+                bodies = []
+                for scope_id in part_ids:
+                    scoped = [
+                        item for item in items
+                        if item.get(field) is not None
+                        and int(item[field]) == scope_id
+                    ]
+                    if not scoped:
+                        raise GuardBlocked(
+                            f"{field} {scope_id}: фразы не найдены.")
+                    body = {field: scope_id}
+                    desc = []
+                    for side, label, new_value, money_value in (
+                        ("search", "поиск", new_search, params.search_bid),
+                        ("network", "сети", new_network, params.network_bid),
+                    ):
+                        if new_value is None:
+                            continue
+                        body["SearchBid" if side == "search" else "NetworkBid"] = new_value
+                        old_vals = [
+                            v for item in scoped
+                            if (v := _bid_of(item, side)) is not None
+                        ]
+                        if old_vals:
+                            lo = money(micros_to_rubles(min(old_vals)))
+                            hi = money(micros_to_rubles(max(old_vals)))
+                            span = lo if lo == hi else f"{lo}–{hi}"
+                        else:
+                            span = "—"
+                        desc.append(
+                            f"{label}: фраз: {len(scoped)}, ставки {span} → "
+                            f"{money(money_value)} ₽"
+                        )
+                        ratios = []
+                        for old in old_vals:
+                            if old > 0 and new_value > 0:
+                                ratios.append(max(new_value / old, old / new_value))
+                        if ratios and max(ratios) > rules.max_bid_ratio:
+                            worst = max(ratios)
+                            over = sum(1 for r in ratios
+                                       if r > rules.max_bid_ratio)
+                            warnings.append(
+                                f"{field} {scope_id} {label}: фраз: "
+                                f"{len(scoped)}, выше порога {over}, худший "
+                                f"случай — изменение в {worst:.1f} раза "
+                                f"(порог {rules.max_bid_ratio:.1f})."
+                            )
+                    bodies.append(body)
+                    preview_lines.append(f"{field} {scope_id}: " + ", ".join(desc))
+                requests.append(
+                    ("keywordbids", "set", {"KeywordBids": bodies}, "v5"))
     # v1.13.0: кампании правок (прямые + через фразы/группы из read выше) —
     # для привязки журнала кампании.
     seen_cids: set[int] = {int(c) for c in params.campaign_ids}
@@ -609,6 +662,7 @@ async def _apply_bid_results(ctx: Ctx, entry: AccountEntry, plan, key: str) -> d
     total = 0
     created: list[int] = []
     last: dict = {}
+    responses: list[dict] = []
     client = ctx.direct()
     try:
         for request in plan.requests:
@@ -620,14 +674,31 @@ async def _apply_bid_results(ctx: Ctx, entry: AccountEntry, plan, key: str) -> d
             ]
             try:
                 result = await client.call(service, method, body, entry.login, version)
-            except DirectUnverifiedError:
-                raise
-            except DirectError as e:
+            except DirectUnverifiedError as e:
+                if not responses and not lines and total == 0:
+                    raise
+                lines.append(f"Результат неизвестен: {e.human_message()}")
                 return {
-                    "status": "failed",
-                    "lines": [f"Ошибка API: {e.human_message()}"],
-                    "response": {"error": e.human_message()},
+                    "status": "unverified",
+                    "lines": lines,
+                    "response": {
+                        "created_ids": created,
+                        "responses": responses,
+                        "last": last,
+                        "error": e.human_message(),
+                    },
                 }
+            except DirectError as e:
+                lines.append(f"Ошибка API: {e.human_message()}")
+                status = "partial" if ok > 0 else "failed"
+                response = {
+                    "created_ids": created,
+                    "responses": responses,
+                    "last": last,
+                    "error": e.human_message(),
+                }
+                return {"status": status, "lines": lines, "response": response}
+            responses.append(result)
             last = result
             batch, n_ok = summarize(labels, result.get(key, []))
             lines.extend(batch)
@@ -640,7 +711,10 @@ async def _apply_bid_results(ctx: Ctx, entry: AccountEntry, plan, key: str) -> d
         await client.aclose()
     response: dict = dict(last)
     if key == "AddResults":
-        response = {"created_ids": created, "response": last}
+        response = {"created_ids": created, "response": last,
+                    "responses": responses}
+    else:
+        response["responses"] = responses
     status = "applied" if ok == total else "failed" if ok == 0 else "partial"
     return {"status": status, "lines": lines, "response": response}
 
@@ -682,6 +756,28 @@ async def _verify_bids_set(ctx: Ctx, entry: AccountEntry, plan) -> dict:
                 bad.append(f"{kid}.network: {got_network} != {want_network}")
     else:
         after = {"checked": len(items)}
+        if not items:
+            bad.append("фразы не найдены в выбранной области")
+        if params.get("campaign_ids"):
+            scope_field, scope_ids = "CampaignId", params["campaign_ids"]
+        elif params.get("adgroup_ids"):
+            scope_field, scope_ids = "AdGroupId", params["adgroup_ids"]
+        else:
+            scope_field, scope_ids = None, []
+        for sid in scope_ids:
+            if not any(
+                item.get(scope_field) is not None
+                and int(item[scope_field]) == int(sid)
+                for item in items
+            ):
+                bad.append(f"{scope_field} {sid}: фразы не найдены")
+        for item in items:
+            kid = item.get("KeywordId")
+            got_search, got_network = _bid_of(item, "search"), _bid_of(item, "network")
+            if want_search is not None and got_search != want_search:
+                bad.append(f"{kid}.search: {got_search} != {want_search}")
+            if want_network is not None and got_network != want_network:
+                bad.append(f"{kid}.network: {got_network} != {want_network}")
     if bad:
         return {"after": after, "ok": False, "note": "read-back НЕ подтвердил: " + "; ".join(bad)}
     return {"after": after, "ok": True, "note": "подтверждено read-back."}
@@ -1183,6 +1279,7 @@ async def _apply_modifiers(ctx: Ctx, entry: AccountEntry, plan) -> dict:
     total = 0
     created: list[int] = []
     last: dict = {}
+    responses: list[dict] = []
     client = ctx.direct()
     try:
         for request in plan.requests:
@@ -1196,14 +1293,34 @@ async def _apply_modifiers(ctx: Ctx, entry: AccountEntry, plan) -> dict:
                 labels = [str(b.get("Id")) for b in body.get("BidModifiers", [])]
             try:
                 result = await client.call(service, method, body, entry.login, version)
-            except DirectUnverifiedError:
-                raise
-            except DirectError as e:
+            except DirectUnverifiedError as e:
+                if not responses and not lines and total == 0:
+                    raise
+                lines.append(f"Результат неизвестен: {e.human_message()}")
                 return {
-                    "status": "failed",
-                    "lines": [f"Ошибка API: {e.human_message()}"],
-                    "response": {"error": e.human_message()},
+                    "status": "unverified",
+                    "lines": lines,
+                    "response": {
+                        "created_ids": created,
+                        "last": last,
+                        "responses": responses,
+                        "error": e.human_message(),
+                    },
                 }
+            except DirectError as e:
+                lines.append(f"Ошибка API: {e.human_message()}")
+                status = "partial" if ok > 0 else "failed"
+                return {
+                    "status": status,
+                    "lines": lines,
+                    "response": {
+                        "created_ids": created,
+                        "last": last,
+                        "responses": responses,
+                        "error": e.human_message(),
+                    },
+                }
+            responses.append(result)
             last = result
             batch, n_ok = summarize(labels, result.get(key, []))
             lines.extend(batch)
@@ -1215,4 +1332,9 @@ async def _apply_modifiers(ctx: Ctx, entry: AccountEntry, plan) -> dict:
     finally:
         await client.aclose()
     status = "applied" if ok == total else "failed" if ok == 0 else "partial"
-    return {"status": status, "lines": lines, "response": {"created_ids": created, "last": last}}
+    return {
+        "status": status,
+        "lines": lines,
+        "response": {"created_ids": created, "last": last,
+                     "responses": responses},
+    }

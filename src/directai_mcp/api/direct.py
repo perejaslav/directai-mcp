@@ -160,7 +160,7 @@ class DirectClient:
                     self.stats.requests += 1
                     self.stats.direct_requests += 1
                     resp = await http.post(url, headers=headers, json=body)
-                except (httpx.TimeoutException, httpx.NetworkError) as e:
+                except httpx.TransportError as e:
                     if is_read and attempt < len(RETRY_PAUSES):
                         self.stats.retries_net += 1
                         await asyncio.sleep(RETRY_PAUSES[attempt])
@@ -191,8 +191,21 @@ class DirectClient:
                     raise err
 
                 if resp.status_code != 200:
+                    if resp.status_code >= 500:
+                        if is_read and attempt < len(RETRY_PAUSES):
+                            self.stats.retries_net += 1
+                            await asyncio.sleep(RETRY_PAUSES[attempt])
+                            continue
+                        if is_read:
+                            raise DirectError(
+                                -1, f"HTTP {resp.status_code}", login=login)
+                        raise DirectUnverifiedError(
+                            -1, f"HTTP {resp.status_code}", login=login)
                     raise DirectError(-1, f"HTTP {resp.status_code}", login=login)
                 if not isinstance(payload.get("result"), dict):
+                    if not is_read:
+                        raise DirectUnverifiedError(
+                            -1, "missing `result` in response", login=login)
                     raise DirectError(-1, "missing `result` in response", login=login)
                 if tally is not None:
                     tally["pages"] = tally.get("pages", 0) + 1

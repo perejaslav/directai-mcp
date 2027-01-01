@@ -52,8 +52,9 @@ def test_schedule_missing_and_malformed():
     assert _fmt_schedule(None) == "—"
     assert _fmt_schedule({}) == "—"
     assert _fmt_schedule({"Schedule": {"Items": ["мусор", "1,2,3"]}}) == "—"
+    # Docs campaigns/get: отсутствующий день = 100% весь день.
     assert _fmt_schedule({"Schedule": [_day(1, range(24))]}) == \
-        "Пн 00:00–24:00 (100%)"
+        "Пн–Вс 00:00–24:00 (100%)"
 
 
 def test_daily_budget():

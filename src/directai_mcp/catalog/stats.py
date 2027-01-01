@@ -211,7 +211,7 @@ class KeywordsParams(StatsParams):
 
 
 class CompareParams(BaseModel):
-    """stats_compare: сравнение двух периодов (v1.1.22).
+    """stats_compare: сравнение двух периодов (v1.1.22; Δ = A−B, Δ% от B).
 
     Отдельная модель (не StatsParams): два явных периода CUSTOM_DATE,
     group_by — разрез сравнения (none/device/region).
@@ -275,14 +275,14 @@ def group_query_rows(
         if match:
             by_metric.setdefault(match.group(1) + ":" + match.group(2), []).append(col)
 
-    groups: dict[str, list[dict]] = {}
-    order: list[str] = []
+    groups: dict[tuple, list[dict]] = {}
+    order: list[tuple] = []
     for row in rows:
-        query = row.get("Query") or "—"
-        if query not in groups:
-            groups[query] = []
-            order.append(query)
-        groups[query].append(row)
+        key = (row.get(ACCOUNT_COL), row.get("Query") or "—")
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(row)
 
     def _sum(items: list[dict], key: str) -> Decimal:
         total = Decimal(0)
@@ -309,10 +309,16 @@ def group_query_rows(
         quantized = value.quantize(Decimal(10) ** -places, rounding=_HALF_UP)
         return format(quantized.normalize(), "f")
 
+    has_account = ACCOUNT_COL in columns or any(ACCOUNT_COL in r for r in rows)
     out: list[dict] = []
-    for query in order:
-        sub = groups[query]
-        row: dict = {
+    for key in order:
+        sub = groups[key]
+        query = key[1]
+        cost = _sum(sub, "Cost")
+        row: dict = {}
+        if has_account:
+            row[ACCOUNT_COL] = key[0]
+        row.update({
             "CampaignId": _text(sub, "CampaignId"),
             "AdGroupId": _text(sub, "AdGroupId"),
             "Query": query,
@@ -320,9 +326,10 @@ def group_query_rows(
             "Criterion": _text(sub, "Criterion"),
             "Impressions": _num(_sum(sub, "Impressions"), 0),
             "Clicks": _num(_sum(sub, "Clicks"), 0),
-            "Cost": _num(_sum(sub, "Cost"), 2),
-        }
+            "Cost": _num(cost, 2),
+        })
         clicks = _sum(sub, "Clicks")
+        cost_present = any(r.get("Cost") is not None for r in sub)
         seen_gids: set[str] = set()
         for key, cols in by_metric.items():
             metric, gid = key.split(":", 1)
@@ -344,7 +351,7 @@ def group_query_rows(
             for col in by_metric.get("Revenue:" + gid, []):
                 row[col] = _num(revenue, 2)
             for col in by_metric.get("CostPerConversion:" + gid, []):
-                row[col] = _num(revenue / conv, 2) if conv else None
+                row[col] = _num(cost / conv, 2) if conv and cost_present else None
             for col in by_metric.get("ConversionRate:" + gid, []):
                 row[col] = _num(conv / clicks * 100, 2) if clicks else None
         out.append(row)
@@ -396,6 +403,9 @@ def group_weekday_rows(
         return columns, rows, ""
     dim_cols = [c for c in columns[:date_pos] if not _is_value_col(c)]
     dim_cols += [c for c in columns[date_pos + 1:] if not _is_value_col(c)]
+    if (ACCOUNT_COL in columns or any(ACCOUNT_COL in r for r in rows)) \
+            and ACCOUNT_COL not in dim_cols:
+        dim_cols.append(ACCOUNT_COL)
     groups: dict[tuple, list[dict]] = {}
     order: list[tuple] = []
     day_sets: dict[tuple, set] = {}
@@ -438,21 +448,24 @@ def group_weekday_rows(
         assert isinstance(weekday, int)
         dims_source = sub[0] if sub else {}
         row: dict = {
-            c: dims_source.get(c) for c in dim_cols if c in columns
+            c: dims_source.get(c) for c in dim_cols
+            if c in columns or c == ACCOUNT_COL
         }
         row["Weekday"] = WEEKDAY_NAMES[weekday]
         if expected is not None and weekday in cal_sets:
             row["DaysInPeriod"] = len(cal_sets[weekday])
         else:
             row["DaysInPeriod"] = len(day_sets[key])
+        cost = _sum(sub, "Cost")
         row["Impressions"] = _num(_sum(sub, "Impressions"), 0)
         row["Clicks"] = _num(_sum(sub, "Clicks"), 0)
-        row["Cost"] = _num(_sum(sub, "Cost"), 2)
+        row["Cost"] = _num(cost, 2)
         if "Conversions" in columns:
             row["Conversions"] = _num(_sum(sub, "Conversions"), 0)
         if "Revenue" in columns:
             row["Revenue"] = _num(_sum(sub, "Revenue"), 2)
         clicks = _sum(sub, "Clicks")
+        cost_present = any(r.get("Cost") is not None for r in sub)
         seen_gids: set[str] = set()
         for gkey in by_metric:
             metric, gid = gkey.split(":", 1)
@@ -472,7 +485,7 @@ def group_weekday_rows(
             for col in by_metric.get("Revenue:" + gid, []):
                 row[col] = _num(revenue, 2)
             for col in by_metric.get("CostPerConversion:" + gid, []):
-                row[col] = _num(revenue / conv, 2) if conv else None
+                row[col] = _num(cost / conv, 2) if conv and cost_present else None
             for col in by_metric.get("ConversionRate:" + gid, []):
                 row[col] = _num(conv / clicks * 100, 2) if clicks else None
         out.append(row)
@@ -505,6 +518,9 @@ def complete_weekday_rows(
         cal_count[wd] = cal_count.get(wd, 0) + 1
     dim_cols = [c for c in columns
                 if c not in ("Weekday", "DaysInPeriod") and not _is_value_col(c)]
+    if (ACCOUNT_COL in columns or any(ACCOUNT_COL in r for r in rows)) \
+            and ACCOUNT_COL not in dim_cols:
+        dim_cols.append(ACCOUNT_COL)
     combos: list[tuple] = []
     base: dict[tuple, dict] = {}
     have: set[tuple] = set()
@@ -551,6 +567,9 @@ def fill_calendar_rows(
     if expected is None:
         return rows, "Календарь не заполнен: период не перечисляется."
     dim_cols = [c for c in columns if c != "Date" and not _is_value_col(c)]
+    if (ACCOUNT_COL in columns or any(ACCOUNT_COL in r for r in rows)) \
+            and ACCOUNT_COL not in dim_cols:
+        dim_cols.append(ACCOUNT_COL)
     have: set[tuple] = set()
     keys: list[tuple] = []
     base: dict[tuple, dict] = {}
@@ -774,6 +793,8 @@ async def resolve_auto_goals(
     entries: list[AccountEntry],
     campaign_ids: list[int],
     mode: str = "key",
+    errors: list[str] | None = None,
+    failed_logins: set[str] | None = None,
 ) -> dict[str, list[str]]:
     """Per-login goal ids from live campaign settings (read-only get).
 
@@ -837,6 +858,13 @@ async def resolve_auto_goals(
     for login, payload in await _asyncio.gather(*(_guarded(e) for e in entries)):
         if isinstance(payload, DirectError):
             out[login] = []
+            if failed_logins is not None:
+                failed_logins.add(login)
+            if errors is not None:
+                errors.append(
+                    f"⚠ {login}: не удалось определить ключевые цели: "
+                    f"{payload.human_message()}"
+                )
         else:
             out[login] = [str(g) for g in payload]
     return out
@@ -1912,6 +1940,7 @@ def _population_totals(
     goals_by_login: dict[str, list[str]],
     goals_info: tuple[list[str], str] | None,
     totals_override: dict[str, Decimal] | None,
+    agg_failed: set[str] | None = None,
 ) -> tuple[dict[str, Decimal], str, list[str], bool, bool]:
     """v1.2.2: общий расчёт итогов key-популяции (_run_report/_run_custom).
 
@@ -1962,7 +1991,11 @@ def _population_totals(
     else:
         render_totals = (totals_override if totals_override is not None
                          else totals(rows))
-    if union_goals and totals_override is not None:
+    # При сбое агрегата у кабинета с целями totals_override смешивает
+    # поцелевые конверсии его строк с «все цели» — полного числа нет.
+    lc_broken = bool(agg_failed and any(
+        goals_by_login.get(login) for login in agg_failed))
+    if union_goals and totals_override is not None and not lc_broken:
         lc_conv = totals_override.get("Conversions") or Decimal(0)
         if lc_conv:
             extra_totals_lines.append(
@@ -1979,6 +2012,7 @@ def _context(
     goals_info: tuple[list[str], str] | None = None,
     value_info: tuple[dict[str, str], str] | None = None,
     goals_by_login: dict[str, list[str]] | None = None,
+    failed_logins: set[str] | None = None,
 ) -> str:
     mark = "[ПЕСОЧНИЦА] " if ctx.sandbox else ""
     # v1.2.2: при >5 кабинетах — только счётчик, без перечисления логинов.
@@ -2003,6 +2037,7 @@ def _context(
         # v1.2.1: смешение популяций — фактическая модель покампанийно.
         mixed = ""
         if goals_by_login:
+            failed = failed_logins or set()
             keyed = [e.login for e in entries if goals_by_login.get(e.login)]
             bare = [e.login for e in entries if not goals_by_login.get(e.login)]
             if keyed and bare:
@@ -2018,14 +2053,24 @@ def _context(
                         for login in keyed
                     )
                     counts += "; " + "; ".join(
-                        f"кабинет {login}: без ключевых целей" for login in bare
+                        f"кабинет {login}: ключевые цели не определены (ошибка)"
+                        if login in failed else f"кабинет {login}: без ключевых целей"
+                        for login in bare
                     )
                     mixed = (f" атрибуция: {attribution} (кабинеты: "
                              f"{', '.join(keyed)}); LC без целей (кабинеты: "
                              f"{', '.join(bare)}). {counts}.")
                 else:
+                    failed_cnt = sum(1 for login in bare if login in failed)
+                    empty_cnt = len(bare) - failed_cnt
+                    parts = []
+                    if failed_cnt:
+                        parts.append("ключевые цели не определены (ошибка): "
+                                     f"{_cabinet(failed_cnt)}")
+                    if empty_cnt:
+                        parts.append(f"LC без целей: {_cabinet(empty_cnt)}")
                     mixed = (f" атрибуция: {attribution}: {_cabinet(len(keyed))}; "
-                             f"LC без целей: {_cabinet(len(bare))}.")
+                             + "; ".join(parts) + ".")
         text = (
             f"{mark}{name}: {accounts}, {_period_label(params)}, расход {vat}, "
             f"атрибуция: {attribution}, целей: {len(goals)} ({src_label}), "
@@ -2057,10 +2102,15 @@ def _context(
     # B3: блок цели и в этом случае (source=campaign/account/none).
     _eg, _es = effective_primary_goal(ctx, params)
     tail = " " + goal_line(ctx, params, (_eg, _es))
+    reason = (
+        "ошибка определения ключевых целей; конверсии/CPA по всем целям (LC), "
+        "не по ключевым"
+        if goals_info and goals_info[1] == "auto-error"
+        else "AUTO неприменима без целей; у кампании нет ключевых целей"
+    )
     return (
         f"{mark}{name}: {accounts}, {_period_label(params)}, расход {vat}, "
-        f"атрибуция: LC (AUTO неприменима без целей; "
-        f"у кампании нет ключевых целей){suffix}.{tail}"
+        f"атрибуция: LC ({reason}){suffix}.{tail}"
     )
 
 
@@ -2124,7 +2174,9 @@ def _is_value_col(col: str) -> bool:
 
 
 async def _effective_goals(
-    ctx: Ctx, entries: list[AccountEntry], params: StatsParams
+    ctx: Ctx, entries: list[AccountEntry], params: StatsParams,
+    errors: list[str] | None = None,
+    failed_logins: set[str] | None = None,
 ) -> tuple[dict[str, list[str]], str]:
     """Explicit goals win; else auto goals when conversions are wanted."""
     explicit = list(params.goals) or list(ctx.settings.goals)
@@ -2132,11 +2184,16 @@ async def _effective_goals(
         return {e.login: list(explicit) for e in entries}, "explicit"
     if not params.with_conversions:
         return {e.login: [] for e in entries}, "none"
+    auto_errors: list[str] = []
     resolved = await resolve_auto_goals(
-        ctx, entries, list(params.campaign_ids), params.goals_mode
+        ctx, entries, list(params.campaign_ids), params.goals_mode,
+        auto_errors, failed_logins,
     )
+    if errors is not None:
+        errors.extend(auto_errors)
     if not any(resolved.values()):
-        return {e.login: [] for e in entries}, "none"
+        return ({e.login: [] for e in entries},
+                "auto-error" if auto_errors else "none")
     return resolved, ("auto-all" if params.goals_mode == "all" else "auto-key")
 
 
@@ -2160,12 +2217,15 @@ async def _run_report(
     if (name == "stats_keywords" and isinstance(params, KeywordsParams)
             and params.match_mode == "split" and "MatchType" not in dims):
         dims = [*dims, "MatchType"]
+    errors: list[str] = []
+    failed_logins: set[str] = set()
     goals_by_login: dict[str, list[str]] = {}
     if definition_override is not None:
         chunks_by_login = {e.login: [definition_override] for e in entries}
         goals_info: tuple[list[str], str] | None = None
     else:
-        goals_by_login, source = await _effective_goals(ctx, entries, params)
+        goals_by_login, source = await _effective_goals(
+            ctx, entries, params, errors, failed_logins)
         chunks_by_login = {
             e.login: [
                 _definition(ctx, params, report_type, dims, chunk)
@@ -2197,6 +2257,8 @@ async def _run_report(
         # v1.1.27: агрегат всегда без измерений (иначе итог — сумма
         # пост-округлённых групп: Slot давал .95 вместо .94).
         agg_rows: list[dict] = []
+        agg_errors: list[str] = []
+        agg_failed: set[str] = set()
         want_agg = bool(goals_info and goals_info[0]) or name == "stats_search_queries"
         no_group = params.model_copy(update={"group_by": "none"})
         if name == "stats_search_queries":
@@ -2216,8 +2278,13 @@ async def _run_report(
                     for e in entries
                 )
             )
-            for _, _, payload in agg_results:
-                if not isinstance(payload, DirectError):
+            for entry, _, payload in agg_results:
+                if isinstance(payload, DirectError):
+                    agg_errors.append(
+                        f"⚠ {entry.login} (итог): {payload.human_message()}"
+                    )
+                    agg_failed.add(entry.login)
+                else:
                     agg_rows.extend(payload)
         # v1.1.26: сверка с агрегатом кампании (показы/клики/расход) —
         # только при фильтре по кампании; запрос бесплатен (Reports).
@@ -2248,11 +2315,8 @@ async def _run_report(
     finally:
         await client.aclose()
 
-    totals_override = totals(agg_rows) if agg_rows else None
-
     columns: list[str] = []
     rows: list[dict] = []
-    errors: list[str] = []
     for entry, cols, payload in results:
         if isinstance(payload, DirectError):
             errors.append(f"⚠ {entry.login}: {payload.human_message()}")
@@ -2260,6 +2324,12 @@ async def _run_report(
         if not columns:
             columns = list(cols)
         rows.extend(payload)
+    errors.extend(agg_errors)
+    # При ошибке агрегата кабинета итог этого кабинета — по его строкам.
+    totals_rows = list(agg_rows)
+    if agg_failed:
+        totals_rows.extend(r for r in rows if r.get(ACCOUNT_COL) in agg_failed)
+    totals_override = totals(totals_rows) if totals_rows else None
     # v1.1.26: группы кампании одним AdGroups.get (статус/тип/счёт).
     group_info: dict = {}
     group_order: list[int] = []
@@ -2284,8 +2354,6 @@ async def _run_report(
         columns, rows, ctx.settings.goal_names, ctx.settings.goal_counters,
         value_types, cost_for_value,
     )
-    # v1.1.29: хедер Revenue до локализации (сырые gid), ключи — в локализованные.
-    raw_hmap = revenue_header_map(columns, value_types)
     # v1.1.27: пометка дублей — по целям с данными (сырые имена колонок).
     goals_data = goals_with_data(columns, rows)
     coverage = ""
@@ -2317,6 +2385,16 @@ async def _run_report(
             + f"Отчёт по запросам покрывает {int(got_impr)} из {int(agg_impr)} "
             f"показов; клики {int(got_clk)} из {int(agg_clk)}."
         )
+    # v1.1.24: свод по дню недели — из Date, до локализации (сырые имена
+    # goal-колонок нужны агрегатору); итог остаётся из агрегата.
+    if params.group_by == "weekday":
+        columns, rows, wd_note = group_weekday_rows(
+            columns, rows, _period_dates(params))
+        if wd_note:
+            coverage += ((" " if coverage else "") + wd_note)
+    # v1.1.29: хедер Revenue до локализации (сырые gid — после локализации
+    # _GOAL_COL_RE не находит id цели).
+    raw_hmap = revenue_header_map(columns, value_types)
     columns, rows = localize_goal_columns(
         columns, rows, ctx.settings.goal_names, ctx.settings.goal_counters
     )
@@ -2325,13 +2403,6 @@ async def _run_report(
         _localize_col(c, ctx.settings.goal_names, ctx.settings.goal_counters): v
         for c, v in raw_hmap.items()
     }
-    # v1.1.24: свод по дню недели — из Date, до локализации (сырые имена
-    # goal-колонок нужны агрегатору); итог остаётся из агрегата.
-    if params.group_by == "weekday":
-        columns, rows, wd_note = group_weekday_rows(
-            columns, rows, _period_dates(params))
-        if wd_note:
-            coverage += ((" " if coverage else "") + wd_note)
     columns, rows = drop_roi(columns, rows)
 
     auto_map: dict = {}
@@ -2438,7 +2509,7 @@ async def _run_report(
     (render_totals, totals_label, extra_totals_lines, _mixing,
      model_col) = _population_totals(
         ctx, params, entries, rows, goals_by_login, goals_info,
-        totals_override)
+        totals_override, agg_failed)
     if model_col and "Модель" not in columns:
         columns.insert(0, "Модель")
     total_cost = render_totals.get("Cost") or Decimal(0)
@@ -2496,7 +2567,7 @@ async def _run_report(
     )
 
     context = _context(ctx, name, entries, params, goals_info, value_info,
-                       goals_by_login=goals_by_login)
+                       goals_by_login=goals_by_login, failed_logins=failed_logins)
     # v1.1.21: сводка по типам критериев — по всем строкам (до обрезки
     # топ-N), перед таблицей фраз: автотаргетинг виден при любом limit.
     if name == "stats_keywords" and rows:
@@ -2596,9 +2667,14 @@ async def _run_custom(ctx: Ctx, params: CustomParams) -> str:
     # v1.1.7: единый режим целей со всеми stats_* — только _effective_goals
     # (явные > авто key > нет). Сниффинг field_names на Conversions/Revenue
     # удалён: with_conversions=false больше не тянет авто-цели.
-    goals_by_login, source = await _effective_goals(ctx, entries, params)
+    errors: list[str] = []
+    failed_logins: set[str] = set()
+    goals_by_login, source = await _effective_goals(
+        ctx, entries, params, errors, failed_logins)
     union = sorted({g for goals in goals_by_login.values() for g in goals})
-    goals_info: tuple[list[str], str] = (union, source if union else "none")
+    goals_info: tuple[list[str], str] = (
+        union, source if union else ("auto-error" if source == "auto-error" else "none")
+    )
     # v1.1.19: primary проверяем до запросов; режим имён колонок.
     # B3: строгая проверка — только явный primary_goal.
     if params.primary_goal:
@@ -2672,21 +2748,25 @@ async def _run_custom(ctx: Ctx, params: CustomParams) -> str:
         # v1.1.6: при group_by агрегат нужен и без целей (сумма ≠ агрегат).
         # _fetch_one без склейки: merged схлопнул бы строки в одну.
         agg_rows: list[dict] = []
+        agg_errors: list[str] = []
+        agg_failed: set[str] = set()
         if (goals_info and goals_info[0]) or params.group_by:
             agg_results = await asyncio.gather(
                 *(_fetch_custom_agg(e) for e in entries)
             )
-            for _, _, payload in agg_results:
-                if not isinstance(payload, DirectError):
+            for entry, _, payload in agg_results:
+                if isinstance(payload, DirectError):
+                    agg_errors.append(
+                        f"⚠ {entry.login} (итог): {payload.human_message()}"
+                    )
+                    agg_failed.add(entry.login)
+                else:
                     agg_rows.extend(payload)
     finally:
         await client.aclose()
 
-    totals_override = totals(agg_rows) if agg_rows else None
-
     columns: list[str] = []
     rows: list[dict] = []
-    errors: list[str] = []
     for entry, cols, payload in results:
         if isinstance(payload, DirectError):
             errors.append(f"⚠ {entry.login}: {payload.human_message()}")
@@ -2694,6 +2774,12 @@ async def _run_custom(ctx: Ctx, params: CustomParams) -> str:
         if not columns:
             columns = list(cols)
         rows.extend(payload)
+    errors.extend(agg_errors)
+    # При ошибке агрегата кабинета итог этого кабинета — по его строкам.
+    totals_rows = list(agg_rows)
+    if agg_failed:
+        totals_rows.extend(r for r in rows if r.get(ACCOUNT_COL) in agg_failed)
+    totals_override = totals(totals_rows) if totals_rows else None
     # v1.1.26: нулевые Revenue-колонки не выводим (как в _run_report).
     columns, rows, rev_dropped = drop_zero_revenue(columns, rows)
     # v1.1.29: типы ценности — только при живых Revenue-данных.
@@ -2741,7 +2827,7 @@ async def _run_custom(ctx: Ctx, params: CustomParams) -> str:
     (render_totals, totals_label, extra_totals_lines, _mixing,
      model_col) = _population_totals(
         ctx, params, entries, rows, goals_by_login, goals_info,
-        totals_override)
+        totals_override, agg_failed)
     if model_col and "Модель" not in columns:
         columns.insert(0, "Модель")
     total_cost = render_totals.get("Cost") or Decimal(0)
@@ -2766,7 +2852,8 @@ async def _run_custom(ctx: Ctx, params: CustomParams) -> str:
         + [c for c in dims_first if c not in ("#", ACCOUNT_COL)]
     )
     context = _context(ctx, "stats_custom", entries, params, goals_info,
-                       value_info, goals_by_login=goals_by_login)
+                       value_info, goals_by_login=goals_by_login,
+                       failed_logins=failed_logins)
     out = finalize(
         ctx,
         context,
@@ -2823,15 +2910,44 @@ COMPARE_METRICS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _compare_conversions(rows: list[dict], primary_gid: str | None) -> Decimal:
+    """Конверсии из строк с целями: по primary либо сумма поцелевых колонок.
+
+    Plain `Conversions` не складывается с `Conversions_<gid>_*` (двойной счёт).
+    """
+    from directai_mcp.fmt import to_decimal as _dec
+
+    if primary_gid:
+        conv = Decimal(0)
+        for r in rows:
+            val = row_goal_conversions(r, primary_gid)
+            if val is not None:
+                conv += val
+        return conv
+    goal_cols = {
+        k for r in rows for k in r
+        if isinstance(k, str) and re.match(r"^Conversions_\d+_", k)
+    }
+    if goal_cols:
+        return sum(
+            (_dec(r.get(k)) or Decimal(0) for r in rows for k in goal_cols),
+            Decimal(0),
+        )
+    return totals(rows).get("Conversions") or Decimal(0)
+
+
 def _compare_dataset(
-    agg_rows: list[dict], conv_col_present: bool, primary_gid: str | None = None
+    agg_rows: list[dict], conv_col_present: bool, primary_gid: str | None = None,
+    conv_rows: list[dict] | None = None, conv_failed: bool = False,
 ) -> dict | None:
-    """v1.1.22: метрики периода из агрегатных строк (сырые Decimal, без округлений).
+    """v1.1.22: метрики периода (сырые Decimal, без округлений).
 
     None — данных нет (пустой ответ или ошибка уже зафиксирована вызывающим).
-    Доли/средние (BounceRate, позиции) — только значение агрегата, никакого
-    суммирования/усреднения по строкам.
+    Показы/клики/расход/доли/средние — из агрегата без целей; конверсии/CR/CPA
+    при conv_rows — из строк с целями (conv_rows).
     B3: при primary_gid конверсии — только по этой цели.
+    conv_failed — запрос с целями упал: конверсии/CR/CPA недоступны («—»),
+    а не нули.
     """
     from directai_mcp.fmt import to_decimal as _dec
 
@@ -2841,18 +2957,11 @@ def _compare_dataset(
     impr = base.get("Impressions") or Decimal(0)
     clicks = base.get("Clicks") or Decimal(0)
     cost = base.get("Cost") or Decimal(0)
-    if primary_gid:
-        conv = Decimal(0)
-        found = False
-        for r in agg_rows:
-            val = row_goal_conversions(r, primary_gid)
-            if val is not None:
-                found = True
-                conv += val
-        if not found:
-            conv = base.get("Conversions") or Decimal(0)
-    else:
-        conv = base.get("Conversions") or Decimal(0)
+    conv = (
+        None if conv_failed else _compare_conversions(
+            conv_rows if conv_rows is not None else agg_rows, primary_gid
+        )
+    )
     first = agg_rows[0]
     out: dict = {
         "Impressions": impr,
@@ -2864,7 +2973,7 @@ def _compare_dataset(
         "AvgImpressionPosition": _dec(first.get("AvgImpressionPosition")),
         "AvgClickPosition": _dec(first.get("AvgClickPosition")),
     }
-    if conv_col_present:
+    if conv_col_present and conv is not None:
         out["Conversions"] = conv
         out["CR"] = (conv / clicks * 100) if clicks else None
         out["CPA"] = (cost / conv) if conv else None
@@ -2920,7 +3029,7 @@ def _fmt_delta(kind: str, delta: Decimal | None) -> str:
 
 
 def _fmt_pct(delta_pct: Decimal | None) -> str:
-    """v1.1.22: Δ% от неокруглённых значений (A=0 → «—», деление запрещено)."""
+    """v1.1.22: Δ% от неокруглённых значений (B=0 → «—», деление запрещено)."""
     from directai_mcp.fmt import num as _num
 
     if delta_pct is None:
@@ -2936,6 +3045,8 @@ def _compare_context(
     params: CompareParams,
     goals: list[str],
     source: str,
+    calc_primary: str | None = None,
+    outside_primary: str | None = None,
 ) -> str:
     """v1.1.22: шапка с единым режимом целей и атрибуции для обоих периодов."""
     from datetime import date as _date
@@ -2960,28 +3071,43 @@ def _compare_context(
         f"расход {vat}, {group}{suffix}."
     )
     if goals:
-        attribution = ",".join(effective_attribution(ctx, params))  # type: ignore[arg-type]
+        models = effective_attribution(ctx, params)  # type: ignore[arg-type]
+        attribution = ",".join(models[:1])
         src_label = {"explicit": "указаны явно",
                      "auto-all": "авто all: PriorityGoals+стратегия+архив+12"}.get(
             source, "авто key: PriorityGoals+стратегия")
         head += (f" атрибуция: {attribution}, целей: {len(goals)} "
                  f"({src_label}), режим: {params.goals_mode}.")
-        head += " " + attribution_line(ctx, params)
+        info = attribution_info(ctx, params)
+        head += (f" Атрибуция: requested={','.join(info['requested'])}, "
+                 f"effective={attribution or 'null'}, source={info['source']}.")
+        if len(models) > 1:
+            head += " Остальные модели атрибуции в сравнении не учитываются."
         # B3: блок цели рядом с атрибуцией.
         _eg, _es = effective_primary_goal(ctx, params)
-        _calc = params.primary_goal or _eg
         head += " " + goal_line(ctx, params, (_eg, _es))
-        mode = conv_mode(len(goals), _calc)
-        if mode == "sum":
-            head += f" {DUP_NOTE.capitalize()}."
-        elif mode == "primary" and _calc:
-            label = goal_label(_calc, ctx.settings.goal_names,
+        if outside_primary:
+            label = goal_label(outside_primary, ctx.settings.goal_names,
                                ctx.settings.goal_counters)
-            head += f" Строки — по цели {label}."
+            head += (f" Основная цель {label} не входит в цели отчёта; "
+                     "CPA по всем целям отчёта.")
+        else:
+            mode = conv_mode(len(goals), calc_primary)
+            if mode == "sum":
+                head += f" {DUP_NOTE.capitalize()}."
+            elif mode == "primary" and calc_primary:
+                label = goal_label(calc_primary, ctx.settings.goal_names,
+                                   ctx.settings.goal_counters)
+                head += f" Строки — по цели {label}."
     else:
         # v1.1.8: без целей Reports игнорирует AttributionModels — фактически LC.
-        head += (" атрибуция: LC (AUTO неприменима без целей; "
-                 "у кампании нет ключевых целей).")
+        reason = (
+            "ошибка определения ключевых целей; конверсии/CPA по всем целям (LC), "
+            "не по ключевым"
+            if source == "auto-error"
+            else "AUTO неприменима без целей; у кампании нет ключевых целей"
+        )
+        head += f" атрибуция: LC ({reason})."
         _eg2, _es2 = effective_primary_goal(ctx, params)
         head += " " + goal_line(ctx, params, (_eg2, _es2))
     return head
@@ -2990,7 +3116,7 @@ def _compare_context(
 @action(
     "stats_compare",
     "read",
-    "Сравнение двух периодов: A, B, Δ абс., Δ% (неделя к неделе)",
+    "Сравнение двух периодов: A, B, Δ=A−B, Δ%=(A−B)/B×100 (база B)",
     ("сравнение", "сравни", "динамика", "периоды", "неделя к неделе",
      "изменения", "прирост", "падение", "compare", "динамика"),
     CompareParams,
@@ -3014,19 +3140,18 @@ async def _run_compare(ctx: Ctx, params: BaseModel) -> str:
             raise ValueError("period start is after period end")
     # _effective_goals/_context-хелперы duck-typed (нужны goals,
     # with_conversions, campaign_ids, goals_mode, attribution).
-    goals_by_login, source = await _effective_goals(ctx, entries, params)  # type: ignore[arg-type]
+    errors: list[str] = []
+    goals_by_login, source = await _effective_goals(
+        ctx, entries, params, errors  # type: ignore[arg-type]
+    )
     union = sorted({g for goals in goals_by_login.values() for g in goals})
     # B3: строгая проверка — только для явного primary_goal; цель из конфига
-    # вне union не валит отчёт (fallback на сумму), CPA всё равно по ней.
+    # вне union не валит отчёт (fallback на сумму целей отчёта).
     if params.primary_goal:
         check_primary(union, params.primary_goal)
     _eff_cmp, _src_cmp = effective_primary_goal(ctx, params)
-    _calc_cmp = params.primary_goal or _eff_cmp
-    if _calc_cmp and _calc_cmp not in union:
-        try:
-            check_primary(union, _calc_cmp)
-        except ValueError:
-            pass
+    primary_outside = bool(_eff_cmp) and _eff_cmp not in union
+    _calc_cmp = params.primary_goal or (_eff_cmp if not primary_outside else None)
 
     dims = list(COMPARE_GROUP_DIMS.get(params.group_by, []))
     report_type = "CUSTOM_REPORT" if dims else "CAMPAIGN_PERFORMANCE_REPORT"
@@ -3054,7 +3179,9 @@ async def _run_compare(ctx: Ctx, params: BaseModel) -> str:
         }
         if goals_chunk:
             definition["Goals"] = list(goals_chunk)
-            definition["AttributionModels"] = effective_attribution(ctx, params)  # type: ignore[arg-type]
+            # Сравнение не суммирует модели атрибуции: только первая.
+            definition["AttributionModels"] = effective_attribution(  # type: ignore[arg-type]
+                ctx, params)[:1]
         return definition
 
     chunks = chunk_goals(goals_by_login[entry.login]) or [[]]
@@ -3062,7 +3189,6 @@ async def _run_compare(ctx: Ctx, params: BaseModel) -> str:
                (params.period_b_from, params.period_b_to))
     client = ctx.reports()
     sem = asyncio.Semaphore(3)
-    errors: list[str] = []
     datasets: list[dict | None] = []
     group_rows: list[list[dict]] = []
     try:
@@ -3075,7 +3201,8 @@ async def _run_compare(ctx: Ctx, params: BaseModel) -> str:
             _, _, agg_payload = await _fetch_one(
                 client, entry, _definition_for(date_from, date_to, [], False), sem
             )
-            if isinstance(detail[2], DirectError):
+            detail_failed = isinstance(detail[2], DirectError)
+            if detail_failed:
                 errors.append(f"⚠ {entry.login}: {detail[2].human_message()}")
                 detail_rows: list[dict] = []
             else:
@@ -3085,12 +3212,17 @@ async def _run_compare(ctx: Ctx, params: BaseModel) -> str:
                 agg_rows: list[dict] = []
             else:
                 agg_rows = [r for r in agg_payload if isinstance(r, dict)]
-            # v1.1.22: итоги долей/средних — только из агрегата (без целей
-            # и измерений); при его отсутствии — из детальных строк нельзя
-            # (суммирование/усреднение запрещено) → метрики отсутствуют.
+            # v1.1.22: показы/клики/расход/доли/средние — только из агрегата
+            # (без целей и измерений); конверсии/CR/CPA при целях — из детальных
+            # строк с целями (агрегат без целей считает все цели).
             if agg_rows:
-                datasets.append(
-                    _compare_dataset(agg_rows, _has_conv_cols(agg_rows), _calc_cmp))
+                datasets.append(_compare_dataset(
+                    agg_rows,
+                    _has_conv_cols(agg_rows) or _has_conv_cols(detail_rows),
+                    _calc_cmp,
+                    detail_rows if goals_by_login[entry.login] else None,
+                    conv_failed=detail_failed and bool(goals_by_login[entry.login]),
+                ))
             elif not dims and detail_rows:
                 datasets.append(
                     _compare_dataset(detail_rows,
@@ -3131,7 +3263,10 @@ async def _run_compare(ctx: Ctx, params: BaseModel) -> str:
     else:
         rows.extend(_metric_rows(None, data_a, data_b))
 
-    context = _compare_context(ctx, entry, params, union, source)
+    context = _compare_context(
+        ctx, entry, params, union, source, _calc_cmp,
+        _eff_cmp if primary_outside else None,
+    )
     out = finalize(
         ctx, context, "stats_compare", columns, rows,
         ctx.settings.max_rows, params.save_as, errors,
@@ -3160,18 +3295,7 @@ def _group_datasets(
         impr = base.get("Impressions") or Decimal(0)
         clicks = base.get("Clicks") or Decimal(0)
         cost = base.get("Cost") or Decimal(0)
-        if primary_gid:
-            conv = Decimal(0)
-            found = False
-            for r in sub:
-                val = row_goal_conversions(r, primary_gid)
-                if val is not None:
-                    found = True
-                    conv += val
-            if not found:
-                conv = base.get("Conversions") or Decimal(0)
-        else:
-            conv = base.get("Conversions") or Decimal(0)
+        conv = _compare_conversions(sub, primary_gid)
         first = sub[0]
         metrics: dict = {
             "Impressions": impr,
@@ -3211,7 +3335,7 @@ def _group_label(
 def _metric_rows(
     group: str | None, data_a: dict | None, data_b: dict | None
 ) -> list[dict]:
-    """v1.1.22: строки A/B/Δ/Δ% по всем метрикам (Δ% только при A≠0)."""
+    """v1.1.22: строки A/B/Δ/Δ% по всем метрикам (Δ=A−B, Δ% от B при B≠0)."""
     rows: list[dict] = []
     for key, label, kind in COMPARE_METRICS:
         a = data_a.get(key) if data_a else None
@@ -3220,11 +3344,11 @@ def _metric_rows(
             delta = None
             pct = None
         elif kind == "pos":
-            delta = b - a
+            delta = a - b
             pct = None
         else:
-            delta = b - a
-            pct = (delta / a * 100) if a != 0 else None
+            delta = a - b
+            pct = (delta / b * 100) if b != 0 else None
         row = {
             "Метрика": label,
             "A": _fmt_ab(kind, a),

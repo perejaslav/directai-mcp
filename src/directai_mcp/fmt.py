@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import time
@@ -171,6 +172,12 @@ def top_totals_line(n: int, t: dict[str, Decimal],
     return f"Итого топ-{n}: " + "; ".join(parts) + "."
 
 
+def _md_cell(text: object) -> str:
+    """Ячейка MD-таблицы: экранировать '|' и убрать переводы строк."""
+    out = str(text).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return out.replace("|", r"\|")
+
+
 def render_table(
     context: str,
     columns: list[str],
@@ -203,7 +210,7 @@ def render_table(
     if not shown and not rows:
         lines.append("Строк нет.")
         return "\n".join(lines)
-    head = [(header_map or {}).get(c, c) for c in columns]
+    head = [_md_cell((header_map or {}).get(c, c)) for c in columns]
     lines.append("| " + " | ".join(head) + " |")
     lines.append("| " + " | ".join("---" for _ in columns) + " |")
     for row in shown:
@@ -217,7 +224,7 @@ def render_table(
             mapping = (value_map or {}).get(c)
             if mapping and value is not None and str(value) in mapping:
                 text = mapping[str(value)]
-            cells.append(text)
+            cells.append(_md_cell(text))
         lines.append("| " + " | ".join(cells) + " |")
     if hidden > 0:
         lines.append("")
@@ -244,6 +251,14 @@ def _csv_cell(value: object) -> str:
     return text
 
 
+def _write_csv(f, columns: list[str], rows: list[dict]) -> None:
+    """Записать CSV через csv.writer: ';' и кавычки по правилам CSV."""
+    writer = csv.writer(f, delimiter=";", lineterminator="\n")
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow([_csv_cell(row.get(c)) for c in columns])
+
+
 def save_csv(
     exports_dir: Path, base: str, columns: list[str], rows: list[dict]
 ) -> Path:
@@ -252,9 +267,7 @@ def save_csv(
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = exports_dir / f"{base}-{stamp}.csv"
     with path.open("w", encoding="utf-8-sig", newline="") as f:
-        f.write(";".join(columns) + "\n")
-        for row in rows:
-            f.write(";".join(_csv_cell(row.get(c)) for c in columns) + "\n")
+        _write_csv(f, columns, rows)
     return path
 
 
@@ -364,9 +377,7 @@ def save_report_table(
             f.write(f"# {action}\n\n{body}\n")
     else:
         with path.open("w", encoding="utf-8-sig", newline="") as f:
-            f.write(";".join(columns) + "\n")
-            for row in rows:
-                f.write(";".join(_csv_cell(row.get(c)) for c in columns) + "\n")
+            _write_csv(f, columns, rows)
     return path
 
 

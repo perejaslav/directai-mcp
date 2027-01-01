@@ -604,6 +604,44 @@ def _gids(params: dict) -> list[int]:
     return []
 
 
+def _item_ids(items: object, key: str) -> list[int]:
+    """ID из списка вложенных объектов модели (groups[].campaign_id и т.п.)."""
+    out: list[int] = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and item.get(key) is not None:
+            out.append(int(item[key]))
+    return out
+
+
+def _require_ids(ids: list[int], action: str, what: str) -> list[int]:
+    if not ids:
+        raise GuardBlocked(
+            f"действие {action}: не указаны {what} для проверки защитой."
+        )
+    return ids
+
+
+async def _modifier_items(
+    client: DirectClient, login: str, ids: list[int]
+) -> dict[int, dict]:
+    if not ids:
+        return {}
+    from directai_mcp.catalog.bids import _MOD_LEVELS
+    items = await client.get_all(
+        "bidmodifiers",
+        {
+            "SelectionCriteria": {"Ids": ids, "Levels": _MOD_LEVELS},
+            "FieldNames": ["Id", "CampaignId", "AdGroupId"],
+        },
+        login,
+        "BidModifiers",
+    )
+    return {
+        int(i["Id"]): i for i in items
+        if isinstance(i, dict) and i.get("Id") is not None
+    }
+
+
 async def check_write(
     ctx: Ctx, client: DirectClient | None, login: str, action: str, params: dict
 ) -> None:
@@ -653,24 +691,40 @@ async def check_write(
                 or params.get("priority_goals_reset"):
             policy(GOALS_BLOCK, GOALS_CONFIRM)
         # v1.1.34: ExcludedSites add — можно в боевой; остальное — только TEST.
+        cids = _require_ids(
+            [int(c) for c in params.get("campaign_ids", [])],
+            action, "campaign_ids",
+        )
         if combat_allowed(action, params):
             return
-        for cid in params.get("campaign_ids", []):
-            await require_test_campaign(ctx, client, login, int(cid))
+        for cid in cids:
+            await require_test_campaign(ctx, client, login, cid)
         return
     if action == "campaigns_state":
-        for cid in params.get("campaign_ids", []):
-            await require_test_campaign(ctx, client, login, int(cid))
+        cids = _require_ids(
+            [int(c) for c in params.get("campaign_ids", [])],
+            action, "campaign_ids",
+        )
+        for cid in cids:
+            await require_test_campaign(ctx, client, login, cid)
         return
-    if action in ("adgroups_create",):
-        for cid in params.get("campaign_ids", []):
-            await require_test_campaign(ctx, client, login, int(cid))
+    if action == "adgroups_create":
+        groups = params.get("groups") or []
+        cids = _require_ids(
+            sorted({int(g["campaign_id"]) for g in groups
+                    if isinstance(g, dict) and g.get("campaign_id") is not None}),
+            action, "campaign_id групп",
+        )
+        for cid in cids:
+            await require_test_campaign(ctx, client, login, cid)
         return
-    if action in ("adgroups_update",):
+    if action == "adgroups_update":
         # v1.1.34: смена только регионов — можно в боевой.
         if combat_allowed(action, params):
             return
-        for gid in _gids(params):
+        gids = _require_ids(
+            _item_ids(params.get("groups"), "id"), action, "id групп")
+        for gid in gids:
             await _require_group(ctx, client, login, gid)
         return
     if action in ("ads_create",):
@@ -682,21 +736,37 @@ async def check_write(
     if action == "ads_state":
         if params.get("operation") == "moderate":
             policy(MODERATE_BLOCK, MODERATE_CONFIRM)
-        for aid in params.get("ad_ids", []):
-            await _require_ad(ctx, client, login, int(aid))
+        aids = _require_ids(
+            [int(a) for a in params.get("ad_ids", [])], action, "ad_ids")
+        for aid in aids:
+            await _require_ad(ctx, client, login, aid)
         return
     if action in ("keywords_add",):
         # v1.1.34: добавление фраз — можно в боевой.
         return
     if action in ("keywords_update", "keywords_state"):
         # v1.1.34: пауза/запуск фраз — можно в боевой; правка текста — TEST.
+        if action == "keywords_update":
+            kids = _require_ids(
+                _item_ids(params.get("items"), "id"), action, "id фраз")
+        else:
+            kids = _require_ids(
+                [int(k) for k in params.get("keyword_ids", [])],
+                action, "keyword_ids",
+            )
         if combat_allowed(action, params):
             return
-        for kid in params.get("keyword_ids", []):
-            await _require_keyword(ctx, client, login, int(kid))
+        for kid in kids:
+            await _require_keyword(ctx, client, login, kid)
         return
     if action == "negatives_set":
         # v1.1.34: add — можно в боевой; replace/наборы — только TEST.
+        if not (params.get("campaign_ids") or params.get("adgroup_ids")
+                or params.get("update_shared_set")
+                or params.get("new_shared_set")):
+            raise GuardBlocked(
+                "действие negatives_set: не указаны кампания, группа или набор."
+            )
         if combat_allowed(action, params):
             return
         for cid in params.get("campaign_ids", []):
@@ -725,13 +795,41 @@ async def check_write(
         return
     if action == "bid_modifiers_set":
         # v1.1.34: add/set корректировок — можно в боевой; delete — TEST.
-        # Delete-путь дополнительно проверяется в prepare (_own_modifier).
         if combat_allowed(action, params):
             return
-        for cid in params.get("campaign_ids", []):
-            await require_test_campaign(ctx, client, login, int(cid))
-        for gid in params.get("adgroup_ids", []):
-            await _require_group(ctx, client, login, int(gid))
+        if not client:
+            raise GuardBlocked("действие bid_modifiers_set: нет клиента для проверки.")
+        set_ids = _item_ids(params.get("set_items"), "id")
+        del_ids = [int(i) for i in (params.get("delete_ids") or [])]
+        if not (set_ids or del_ids or params.get("add_items")):
+            raise GuardBlocked(
+                "действие bid_modifiers_set: укажите set_items, add_items "
+                "или delete_ids для проверки защитой."
+            )
+        mods = await _modifier_items(client, login, sorted(set(set_ids + del_ids)))
+        for mid in sorted(set(set_ids + del_ids)):
+            item = mods.get(mid)
+            if item is None:
+                raise GuardBlocked(f"корректировка {mid} не найдена в {login}.")
+            if item.get("AdGroupId") is not None:
+                await _require_group(ctx, client, login, int(item["AdGroupId"]))
+            elif item.get("CampaignId") is not None:
+                await require_test_campaign(
+                    ctx, client, login, int(item["CampaignId"]))
+            else:
+                raise GuardBlocked(
+                    f"корректировка {mid}: нет привязки к кампании/группе.")
+        for add in params.get("add_items") or []:
+            if not isinstance(add, dict):
+                continue
+            if add.get("adgroup_id") is not None:
+                await _require_group(
+                    ctx, client, login, int(add["adgroup_id"]))
+            elif add.get("campaign_id") is not None:
+                await require_test_campaign(
+                    ctx, client, login, int(add["campaign_id"]))
+            else:
+                raise GuardBlocked("корректировка add: нет кампании/группы.")
         return
     if action == "offline_conversions_upload":
         return

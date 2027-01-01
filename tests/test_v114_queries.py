@@ -9,7 +9,11 @@ from directai_mcp.catalog.ads import _cut
 from directai_mcp.catalog.campaigns import _join
 from directai_mcp.catalog.common import clean_phrase
 from directai_mcp.catalog.registry import ACTIONS, Ctx
-from directai_mcp.catalog.stats import SearchQueriesParams, group_query_rows
+from directai_mcp.catalog.stats import (
+    SearchQueriesParams,
+    group_query_rows,
+    group_weekday_rows,
+)
 from directai_mcp.config import AccountEntry, Settings
 
 RURL = "https://api.direct.yandex.com/json/v5/reports"
@@ -46,19 +50,29 @@ def test_group_sums_and_recomputes():
 
 
 def test_group_goal_columns():
-    cols = ["Query", "Conversions_1_AUTO", "Revenue_1_AUTO",
+    cols = ["Query", "Cost", "Conversions_1_AUTO", "Revenue_1_AUTO",
             "CostPerConversion_1_AUTO"]
     rows = [
-        {"Query": "q", "Conversions_1_AUTO": "1", "Revenue_1_AUTO": "200.00",
-         "CostPerConversion_1_AUTO": "100.00"},
-        {"Query": "q", "Conversions_1_AUTO": "1", "Revenue_1_AUTO": "200.00",
-         "CostPerConversion_1_AUTO": "100.00"},
+        {"Query": "q", "Cost": "100.00", "Conversions_1_AUTO": "1",
+         "Revenue_1_AUTO": "200.00", "CostPerConversion_1_AUTO": "100.00"},
+        {"Query": "q", "Cost": "100.00", "Conversions_1_AUTO": "1",
+         "Revenue_1_AUTO": "200.00", "CostPerConversion_1_AUTO": "100.00"},
     ]
     grouped, _ = group_query_rows(cols, rows)
     row = grouped[0]
     assert row["Conversions_1_AUTO"] == "2"
     assert row["Revenue_1_AUTO"] == "400"
-    assert row["CostPerConversion_1_AUTO"] == "200"
+    assert row["CostPerConversion_1_AUTO"] == "100"
+    # Без колонки Cost расход неизвестен — CPA не «0», а None.
+    nocost_cols = [c for c in cols if c != "Cost"]
+    nocost_rows = [{k: v for k, v in r.items() if k != "Cost"} for r in rows]
+    assert group_query_rows(nocost_cols, nocost_rows)[0][0][
+        "CostPerConversion_1_AUTO"] is None
+    _, wout, _ = group_weekday_rows(
+        ["Date"] + nocost_cols,
+        [{"Date": "2026-09-14", **r} for r in nocost_rows],
+    )
+    assert wout[0]["CostPerConversion_1_AUTO"] is None
 
 
 def _tsv(body):
