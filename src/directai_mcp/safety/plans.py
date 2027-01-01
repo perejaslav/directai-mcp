@@ -53,6 +53,9 @@ class Plan:
     danger: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     status: str = STATUS_PENDING
+    # v1.17.7: снимок читаемого состояния перед записью (защита от
+    # потерянного обновления); None — проверка не требуется.
+    precondition: dict | None = None
 
 
 def plans_dir_for(data_dir: Path) -> Path:
@@ -106,6 +109,7 @@ class PlanStore:
             "danger": list(plan.danger or []),
             "created_at": plan.created_at,
             "status": plan.status,
+            "precondition": plan.precondition,
         }
         return json.dumps(doc, ensure_ascii=False, default=repr).encode("utf-8")
 
@@ -123,6 +127,7 @@ class PlanStore:
             danger=list(doc.get("danger") or []),
             created_at=float(doc.get("created_at") or 0.0),
             status=str(doc.get("status") or STATUS_PENDING),
+            precondition=doc.get("precondition"),
         )
 
     def _read_doc(self, plan_id: str) -> dict | None:

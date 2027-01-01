@@ -426,15 +426,28 @@ MAX_KW_LEN = 4096
 MIN_KW_BID = 0.30
 
 
-def _kw_content_words(text: str) -> list[str]:
-    """Слова фразы без операторов (минус-слова не считаются, по докам)."""
+def _kw_words(text: str, *, include_minus: bool = False) -> list[str]:
+    """Слова фразы без операторов; минус-слова — только при include_minus.
+
+    Минус-слова (токен начинается с '-') не считаются в лимит 7 слов и не
+    участвуют в эвристике пересечения с минус-фразами; лимит 35 символов
+    на слово (без самого минуса) действует и для них. Дефис внутри слова
+    («санкт-петербург») оператором не является.
+    """
     words = []
     for token in text.split():
+        if token.startswith("-") and not include_minus:
+            continue
         word = token.lstrip("-!+\"'").rstrip("\"'")
         word = word.strip("()")
         if word:
             words.append(word)
     return words
+
+
+def _kw_content_words(text: str) -> list[str]:
+    """Слова фразы без минус-слов (лимит 7 слов и эвристика минусов)."""
+    return _kw_words(text)
 
 
 def _validate_kw_text(text: str) -> None:
@@ -448,7 +461,7 @@ def _validate_kw_text(text: str) -> None:
     words = _kw_content_words(norm)
     if len(words) > MAX_KW_WORDS:
         raise ValueError(f"фраза «{norm}»: {len(words)} слов (лимит {MAX_KW_WORDS}).")
-    for word in words:
+    for word in _kw_words(norm, include_minus=True):
         if len(word) > MAX_KW_WORD_LEN:
             raise ValueError(
                 f"фраза «{norm}»: слово «{word[:20]}…» длиннее {MAX_KW_WORD_LEN}."

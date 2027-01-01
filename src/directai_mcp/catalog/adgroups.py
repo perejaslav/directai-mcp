@@ -485,13 +485,15 @@ async def _prepare_adgroups_update(
     assert isinstance(params, AdGroupsUpdateParams)
     ids = [g.id for g in params.groups]
     client = ctx.direct()
+    need_neg = any(g.negatives is not None for g in params.groups)
     try:
         found = await client.get_all(
             "adgroups",
             {
                 "SelectionCriteria": {"Ids": ids},
                 "FieldNames": ["Id", "Name", "CampaignId", "RegionIds",
-                               "RestrictedRegionIds"],
+                               "RestrictedRegionIds"]
+                + (["NegativeKeywords"] if need_neg else []),
             },
             entry.login,
             "AdGroups",
@@ -577,6 +579,20 @@ async def _prepare_adgroups_update(
             raise ValueError(f"группа {item.id}: нечего менять.")
         bodies.append(body)
         lines.append(f"{current[item.id].get('Name')} ({item.id}): " + "; ".join(desc))
+    from directai_mcp.catalog.precondition import _norm_neg_list
+    groups_pre: dict = {}
+    for item in params.groups:
+        exp: dict = {}
+        cur_item = current[item.id]
+        if item.regions is not None:
+            cur_regions = _signed(cur_item.get("RegionIds"))
+            cur_regions += [-r for r in _signed(
+                cur_item.get("RestrictedRegionIds"))]
+            exp["regions"] = sorted(set(cur_regions))
+        if item.negatives is not None:
+            exp["negatives"] = _norm_neg_list(cur_item.get("NegativeKeywords"))
+        if exp:
+            groups_pre[str(item.id)] = exp
     return {
         # v1.13.0: campaign_ids — id кампании каждой группы (CampaignId уже
         # запрошен выше), для привязки журнала кампании.
@@ -591,6 +607,7 @@ async def _prepare_adgroups_update(
         "requests": [("adgroups", "update", {"AdGroups": bodies})],
         "preview": "Будет выполнено:\n" + "\n".join(f"- {line}" for line in lines),
         "warnings": warnings,
+        "precondition": {"groups": groups_pre} if groups_pre else None,
     }
 
 
@@ -620,6 +637,8 @@ async def _verify_adgroups_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict:
     params = plan.params
     assert isinstance(params, dict)
     ids = [g["id"] for g in params["groups"]]
+    need_neg = any(g.get("negatives") is not None for g in params["groups"])
+    need_track = any(g.get("tracking_params") is not None for g in params["groups"])
     client = ctx.direct()
     try:
         found = await client.get_all(
@@ -627,7 +646,9 @@ async def _verify_adgroups_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict:
             {
                 "SelectionCriteria": {"Ids": ids},
                 "FieldNames": ["Id", "Name", "RegionIds",
-                               "RestrictedRegionIds"],
+                               "RestrictedRegionIds"]
+                + (["NegativeKeywords"] if need_neg else [])
+                + (["TrackingParams"] if need_track else []),
             },
             entry.login,
             "AdGroups",
@@ -661,6 +682,23 @@ async def _verify_adgroups_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict:
                 -r for r in _signed(cur.get("RestrictedRegionIds"))})
             if got != want:
                 bad.append(f"{item['id']}.regions: {got!r}")
+        if item.get("negatives") is not None:
+            from directai_mcp.catalog.negatives import _norm_negative
+            raw = cur.get("NegativeKeywords")
+            seq = raw.get("Items") if isinstance(raw, dict) else raw
+            got_n = {_norm_negative(p) for p in (seq or [])} - {""}
+            want_n = {_norm_negative(p) for p in item["negatives"]} - {""}
+            if got_n != want_n:
+                bad.append(f"{item['id']}.negatives: {len(got_n)} шт")
+        if item.get("tracking_params") is not None:
+            if not isinstance(cur, dict) or "TrackingParams" not in cur:
+                bad.append(
+                    f"{item['id']}.tracking_params: не удалось сравнить "
+                    "(нет в read-back)")
+            elif str(cur.get("TrackingParams") or "") != str(
+                    item["tracking_params"]):
+                bad.append(
+                    f"{item['id']}.tracking_params: {cur.get('TrackingParams')!r}")
     if bad:
         return {
             "after": current,

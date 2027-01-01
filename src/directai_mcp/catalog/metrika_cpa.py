@@ -296,27 +296,43 @@ async def _cpa(ctx: Ctx, params: BaseModel) -> str:
     raw: list[dict] = []
     unmatched_direct: list[str] = []
 
-    def _take_by_name(name: str) -> tuple[dict | None, str]:
-        """Запасной ключ 2: точное совпадение имени (ID не совпал).
+    # Три прохода: сначала точные ID для всех кампаний, затем ID+1e8 для
+    # оставшихся, и только затем имя — иначе более дорогая кампания с тем же
+    # именем или совпавшим сдвигом забирает чужие визиты.
+    matched: dict[str, tuple[dict, str]] = {}
+    for cid in direct_rows:
+        meta = metrika.pop(cid, None)
+        if meta is not None:
+            matched[cid] = (meta, "ID")
 
-        Только при единственном кандидате; иначе — несопоставлено.
-        """
-        hits = [k for k, v in metrika.items() if v["name"] == name]
-        if len(hits) == 1:
-            return metrika.pop(hits[0]), "имя"
-        return None, ""
+    for cid in direct_rows:
+        if cid in matched or not cid.isdigit():
+            continue
+        # Запасной ключ 1: у старых кампаний OrderID = CampaignId + 1e8.
+        meta = metrika.pop(str(int(cid) + 100_000_000), None)
+        if meta is not None:
+            matched[cid] = (meta, "ID+сдвиг")
+
+    # Запасной ключ 2: точное совпадение имени. Только когда имя однозначно
+    # и с одной, и с другой стороны среди оставшихся.
+    rest_cids = [cid for cid in direct_rows if cid not in matched]
+    direct_names: dict[str, list[str]] = {}
+    for cid in rest_cids:
+        direct_names.setdefault(direct_rows[cid]["name"], []).append(cid)
+    metrika_names: dict[str, list[str]] = {}
+    for oid, v in metrika.items():
+        metrika_names.setdefault(v["name"], []).append(oid)
+    for cid in rest_cids:
+        name = direct_rows[cid]["name"]
+        if (len(direct_names[name]) == 1
+                and len(metrika_names.get(name, [])) == 1):
+            oid = metrika_names[name][0]
+            matched[cid] = (metrika.pop(oid), "имя")
 
     for cid, direct in sorted(
         direct_rows.items(), key=lambda kv: _num(kv[1]["cost"]), reverse=True
     ):
-        meta = metrika.pop(cid, None)
-        match = "ID" if meta else ""
-        if meta is None and cid.isdigit():
-            # Запасной ключ 1: у старых кампаний OrderID = CampaignId + 1e8.
-            meta = metrika.pop(str(int(cid) + 100_000_000), None)
-            match = "ID+сдвиг" if meta else ""
-        if meta is None:
-            meta, match = _take_by_name(direct["name"])
+        meta, match = matched.get(cid, (None, ""))
         visits = meta["visits"] if meta else 0.0
         bounce = meta["bounce"] if meta else 0.0
         goals = meta["goals"] if meta else 0.0

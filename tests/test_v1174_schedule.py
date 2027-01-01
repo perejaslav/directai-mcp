@@ -17,7 +17,7 @@ from directai_mcp.catalog.campaigns import (
     _fmt_schedule,
     _prepare_campaigns_update,
     _schedule_hours,
-    _schedule_items,
+    _schedule_pct_items,
     _schedule_slots,
     _verify_campaigns_updated,
 )
@@ -92,7 +92,10 @@ def _prep_body(prep):
 
 
 def test_items_roundtrip_to_display():
-    items = _schedule_items({d: range(10, 19) for d in range(1, 6)})
+    items = _schedule_pct_items({
+        d: [100 if h in range(10, 19) else 0 for h in range(24)]
+        if d <= 5 else [0] * 24
+        for d in range(1, 8)})
     assert len(items) == 7  # все дни, пустые — нули
     assert _fmt_schedule({"Schedule": {"Items": items}}) == \
         "Пн–Пт 10:00–19:00 (100%); Сб–Вс 0%"
@@ -210,7 +213,11 @@ def _plan(sent_tt, version="v5"):
 
 
 def _sent(days, hours):
-    return {"Schedule": {"Items": _schedule_items({d: hours for d in days})}}
+    by_day = {
+        d: [100 if h in hours else 0 for h in range(24)] if d in days else [0] * 24
+        for d in range(1, 8)
+    }
+    return {"Schedule": {"Items": _schedule_pct_items(by_day)}}
 
 
 async def test_verify_schedule_ok(respx_mock, tmp_path):

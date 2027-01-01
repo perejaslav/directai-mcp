@@ -498,13 +498,20 @@ async def _apply_extensions_create(ctx: Ctx, entry: AccountEntry, plan) -> dict:
         for service, method, body, version in (split_request(r) for r in plan.requests):
             try:
                 result = await client.call(service, method, body, entry.login, version)
-            except DirectUnverifiedError:
-                raise
-            except DirectError as e:
+            except DirectUnverifiedError as e:
+                if not response and not all_lines:
+                    raise
                 return {
-                    "status": "failed",
+                    "status": "unverified",
+                    "lines": all_lines + [f"Результат неизвестен: {e.human_message()}"],
+                    "response": {**response, "error": e.human_message()},
+                }
+            except DirectError as e:
+                status = "partial" if oks > 0 else "failed"
+                return {
+                    "status": status,
                     "lines": all_lines + [f"Ошибка API: {e.human_message()}"],
-                    "response": {"error": e.human_message()},
+                    "response": {**response, "error": e.human_message()},
                 }
             response[f"{service}.{method}"] = result
             count = len(

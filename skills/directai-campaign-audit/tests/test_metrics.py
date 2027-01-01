@@ -50,7 +50,7 @@ class TestCompare(unittest.TestCase):
         self.assertIn("не видно", result["note"])
 
     def test_tool_style_wrong_delta_is_not_used(self):
-        # stats_compare отдаёт Δ% от базы A и меняет знак — проверяем, что мы считаем сами.
+        # Формула аудита: Δ = A−B, Δ% = (A−B)/B × 100 (не берём из инструмента).
         a, b = 326064, 257550
         result = m.compare(a, b)
         self.assertEqual(result["pct"], (a - b) / b * 100)

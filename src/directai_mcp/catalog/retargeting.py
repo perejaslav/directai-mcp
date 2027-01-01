@@ -531,7 +531,7 @@ async def _prepare_list_update(ctx: Ctx, entry: AccountEntry, params: BaseModel)
         found = await client.get_all(
             "retargetinglists",
             {"SelectionCriteria": {"Ids": [int(params.list_id)]},
-             "FieldNames": ["Id", "Type", "Name", "Rules"]},
+             "FieldNames": ["Id", "Type", "Name", "Description", "Rules"]},
             entry.login, "RetargetingLists")
     finally:
         await client.aclose()
@@ -564,13 +564,44 @@ async def _prepare_list_update(ctx: Ctx, entry: AccountEntry, params: BaseModel)
             f"{human_rules(api_rules, ctx.settings.goal_names)}"
         )
         lines.append(AND_OR_NOTE)
+    snapshot: dict = {"name": current.get("Name")}
+    if params.description is not None:
+        snapshot["description"] = current.get("Description")
+    if params.rules is not None:
+        snapshot["rules"] = current.get("Rules") or []
+    precondition = {"id": int(params.list_id), "list": snapshot}
     return {
         "before": before,
         "requests": [("retargetinglists", "update", {"RetargetingLists": [body]}, "v5")],
         "preview": f"Условие {params.list_id} ({list_type}):\n"
                    + "\n".join(f"- {line}" for line in lines),
         "warnings": warnings,
+        "precondition": precondition,
     }
+
+
+def _subset_match(sent: object, got: object) -> bool:
+    """Вложенное сравнение: поля из sent присутствуют и совпадают в got."""
+    if isinstance(sent, dict):
+        return isinstance(got, dict) and all(
+            k in got and _subset_match(v, got[k]) for k, v in sent.items())
+    if isinstance(sent, list):
+        if not isinstance(got, list) or len(sent) != len(got):
+            return False
+        used: set[int] = set()
+        for s in sent:
+            for j, g in enumerate(got):
+                if j not in used and _subset_match(s, g):
+                    used.add(j)
+                    break
+            else:
+                return False
+        return True
+    if isinstance(sent, bool) or isinstance(got, bool):
+        return sent is got
+    if isinstance(sent, (int, float)) and isinstance(got, (int, float)):
+        return float(sent) == float(got)
+    return sent == got
 
 
 async def _verify_list_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict:
@@ -582,7 +613,7 @@ async def _verify_list_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict:
         found = await client.get_all(
             "retargetinglists",
             {"SelectionCriteria": {"Ids": [int(params["list_id"])]},
-             "FieldNames": ["Id", "Name", "Description"]},
+             "FieldNames": ["Id", "Name", "Description", "Rules"]},
             entry.login, "RetargetingLists")
     finally:
         await client.aclose()
@@ -591,6 +622,15 @@ async def _verify_list_updated(ctx: Ctx, entry: AccountEntry, plan) -> dict:
     bad = []
     if "Name" in want and found[0].get("Name") != want["Name"]:
         bad.append("name не совпало")
+    if ("Description" in want and str(found[0].get("Description") or "")
+            != str(want.get("Description") or "")):
+        bad.append("description не совпало")
+    if "Rules" in want:
+        got_rules = found[0].get("Rules")
+        if got_rules is None:
+            bad.append("rules: не удалось сравнить (нет в read-back)")
+        elif not _subset_match(want["Rules"], got_rules):
+            bad.append("rules не совпали")
     if bad:
         return {"after": found[0], "ok": False,
                 "note": "read-back НЕ подтвердил: " + "; ".join(bad)}

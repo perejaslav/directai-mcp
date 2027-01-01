@@ -1309,12 +1309,21 @@ async def _prepare_ads_update(ctx: Ctx, entry: AccountEntry, params: BaseModel) 
                 "v501",
             )
         )
+    precondition = None
+    if params.extension_mode in ("add", "remove") \
+            and params.ad_extension_ids is not None:
+        ads_pre = {}
+        for aid in params.ad_ids:
+            sub = found[aid].get("TextAd") or found[aid].get("ResponsiveAd") or {}
+            ads_pre[str(aid)] = ext_ids(sub)
+        precondition = {"ads": ads_pre}
     return {
         "before": before,
         "requests": requests,
         "preview": "Будет выполнено:\n"
         + "\n".join(f"- {line}" for line in preview_lines),
         "warnings": warnings,
+        "precondition": precondition,
     }
 
 
@@ -1330,13 +1339,20 @@ async def _apply_ads_update(ctx: Ctx, entry: AccountEntry, plan) -> dict:
         for service, method, body, version in (split_request(r) for r in plan.requests):
             try:
                 result = await client.call(service, method, body, entry.login, version)
-            except DirectUnverifiedError:
-                raise
-            except DirectError as e:
+            except DirectUnverifiedError as e:
+                if not response and not all_lines:
+                    raise
                 return {
-                    "status": "failed",
+                    "status": "unverified",
+                    "lines": all_lines + [f"Результат неизвестен: {e.human_message()}"],
+                    "response": {**response, "error": e.human_message()},
+                }
+            except DirectError as e:
+                status = "partial" if oks > 0 else "failed"
+                return {
+                    "status": status,
                     "lines": all_lines + [f"Ошибка API: {e.human_message()}"],
-                    "response": {"error": e.human_message()},
+                    "response": {**response, "error": e.human_message()},
                 }
             response[f"{service}.{method}.{version}"] = result
             ids = [str(a.get("Id")) for a in body["Ads"]]
@@ -1889,29 +1905,46 @@ async def _prepare_ads_state(ctx: Ctx, entry: AccountEntry, params: BaseModel) -
     }
 
 
+#: Docs (Ad object, «Статус и состояние объявления»): MODERATION —
+#: Status (результат модерации), а не State. После отправки объявление может
+#: быстро уйти дальше — PREACCEPTED/ACCEPTED.
+_ADS_MODERATE_OK = frozenset({"MODERATION", "PREACCEPTED", "ACCEPTED"})
+
+
 async def _verify_ads_state(ctx: Ctx, entry: AccountEntry, plan) -> dict:
     params = plan.params
     assert isinstance(params, dict)
-    expected = _ADS_EXPECTED[params["operation"]]
+    operation = params["operation"]
     client = ctx.direct()
     try:
         items = await client.get_all(
             "ads",
             {
                 "SelectionCriteria": {"Ids": params["ad_ids"]},
-                "FieldNames": ["Id", "State"],
+                "FieldNames": ["Id", "State", "Status"],
             },
             entry.login,
             "Ads",
         )
     finally:
         await client.aclose()
-    after = {int(i["Id"]): i.get("State") for i in items if i.get("Id") is not None}
-    bad = [
-        f"{aid}: {after.get(aid)} != {expected}"
-        for aid in params["ad_ids"]
-        if after.get(aid) != expected
-    ]
+    if operation == "moderate":
+        after = {int(i["Id"]): i.get("Status") for i in items
+                 if i.get("Id") is not None}
+        bad = [
+            f"{aid}: {after.get(aid)} не в {sorted(_ADS_MODERATE_OK)}"
+            for aid in params["ad_ids"]
+            if after.get(aid) not in _ADS_MODERATE_OK
+        ]
+    else:
+        expected = _ADS_EXPECTED[operation]
+        after = {int(i["Id"]): i.get("State") for i in items
+                 if i.get("Id") is not None}
+        bad = [
+            f"{aid}: {after.get(aid)} != {expected}"
+            for aid in params["ad_ids"]
+            if after.get(aid) != expected
+        ]
     if bad:
         return {
             "after": after,

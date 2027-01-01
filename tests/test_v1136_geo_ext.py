@@ -109,6 +109,7 @@ def _resp_ad(aid=11, ext=()):
 async def test_ads_ext_add_merges(respx_mock, tmp_path):
     respx_mock.post(f"{BASE}/ads").mock(side_effect=[
         _ok({"Ads": [_resp_ad(ext=(1,))]}),
+        _ok({"Ads": [_resp_ad(ext=(1,))]}),  # перечитывание перед записью
         _ok({"Ads": [_resp_ad(ext=(1, 2))]}),
     ])
     respx_mock.post(f"{BASE}/adextensions").mock(
